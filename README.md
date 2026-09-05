@@ -52,7 +52,9 @@ EnterWeb/
     applicator/              human_behavior (mouse/typing), page_awareness, form adapters, upload ladders
   arsenal/CUSTOM_FORM_ARSENAL.md   the learned tool-combination playbook for hostile forms
   skills/                    Claude Code slash commands: do.md (autonomous web task), audit-browser.md
-  docs/                      FIELD_NOTES.md (operating knowledge), SESSION_CACHE_README.txt
+  docs/                      FIELD_NOTES.md (operating knowledge), STEALTH_AUDIT_SPEC.md (detection-vector catalog),
+                             STEALTH_BROWSER_REFERENCE.md (engine reference), SITE_NOTES_HALO_LMS.md (one LMS, selectors verbatim),
+                             SESSION_CACHE_README.txt
 ```
 
 ## How an agent uses it

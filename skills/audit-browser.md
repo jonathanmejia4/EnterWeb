@@ -7,8 +7,8 @@ description: "Audit the stealth browser — the full detectability runbook. Runs
 > Trigger phrases: **"audit browser"**, "audit the browser", "is the browser still invisible",
 > "run the stealth audit", `/audit-browser`. Runs the COMPLETE method set we use to verify the
 > stealth browser presents as a genuine human macOS Chrome. Self-contained — every method below is
-> copy-pasteable. Deeper context + the full detection-vector catalog: `STEALTH_AUDIT_SPEC.md`
-> (see docs/) and `STEALTH_BROWSER_REFERENCE.md`.
+> copy-pasteable. Deeper context + the full detection-vector catalog: `docs/STEALTH_AUDIT_SPEC.md`
+> and `docs/STEALTH_BROWSER_REFERENCE.md` (in the EnterWeb repo).
 >
 > Modes: default = **full** (all 5 tests). `/audit-browser quick` = Test 1 only (the internal gate).
 
@@ -126,7 +126,7 @@ browser_evaluate(js="() => ({ click_isTrusted: window.__clickTrusted, keys: wind
 ---
 
 ## Test 5 (optional, deep) — extend coverage
-For a thorough audit, also spot-check the §2 vector catalog in `STEALTH_AUDIT_SPEC.md` (canvas/WebGL/audio
+For a thorough audit, also spot-check the §2 vector catalog in `docs/STEALTH_AUDIT_SPEC.md` (canvas/WebGL/audio
 fingerprint, permissions↔Notification consistency, timezone↔locale↔IP, worker↔main). To map NEW detection
 techniques, dispatch a research swarm per the `/subagents` contract (web-only; never the stealth browser),
 then add any new signal as a check in `detectability_audit.py`.

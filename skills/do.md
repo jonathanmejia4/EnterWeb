@@ -108,9 +108,10 @@ survived the solver ladder.
 
 ## Step 0 — Load the methodology + arsenal (MANDATORY, once per task)
 
-1. **Read the local arsenal ladders** (a tool-combination playbook for hostile widgets — custom
-   dropdowns, react-select, shadow DOM, focus-revert fields, file uploads, etc.), if the project
-   maintains one. You will lean on it whenever a normal action fails.
+1. **Read the local arsenal ladders: `arsenal/CUSTOM_FORM_ARSENAL.md`** (a tool-combination playbook
+   for hostile widgets — custom dropdowns, react-select, shadow DOM, focus-revert fields, file
+   uploads, etc.). This is MANDATORY, every task — you will lean on it whenever a normal action
+   fails.
 2. **Internalize the Relentless Mantra:** *"When something fails, try something else. Explore your
    arsenal for a tool better suited. You can combine different tools."* Tools have **ladders**;
    tools **combine**.
@@ -166,8 +167,8 @@ For each step, the rhythm is:
    form or modal is active, a scoped snapshot (`active_form` / `active_modal`). Use stable IDs from
    the prior snapshot.
 4. Act with the right tool: `fill_field`, `click_element`, `select_option`,
-   `pick_from_dropdown`, the `*_in_iframe` family, `upload_file*`, `press_key_in_iframe`,
-   `scroll_page`/`scroll_in_region`. Trust `fill_field`'s `persisted` flag.
+   `pick_from_dropdown`, `fill_quick_answers`, the `*_in_iframe` family, `upload_file*`,
+   `press_key_in_iframe`, `scroll_page`/`scroll_in_region`. Trust `fill_field`'s `persisted` flag.
 5. On any failure, **climb the arsenal ladder** (Step 0) — and when stuck on a hostile widget,
    query any stored technique library for a proven approach on that kind of site/widget.
 6. CAPTCHA → `solve_captcha()` (it runs a multi-tier stack); only escalate to vision if it survives.
@@ -204,6 +205,37 @@ When the task is "find sources / research X":
    does not silently roll on into drafting a deliverable. Producing the actual write-up/file is a
    separate mode (Step 4b for prose; use whatever file-editing tooling the project has for other
    formats). This line scopes THIS mode; it is not a limit on those.
+
+## Step 4a — Assessment / high-stakes form mode
+
+When the task is a graded quiz, test, exam, certification form, or any other auto-graded/
+high-stakes assessment, treat it with more care than an ordinary form fill. If the project defines
+a dedicated procedure or specialized skill for this, load and follow it instead of improvising —
+this section is the generic fallback sequence when no such procedure exists:
+
+1. **Read the relevant reference/study material FIRST**, before the timer or the form itself
+   starts, and decide your answers from that material — not from general/training-data knowledge
+   when an authoritative source is reachable. Resolve every uncertain item against that material
+   rather than flagging it and moving on.
+2. **Ingest the questions from the DOM**, not from a screenshot — a snapshot/scrape gives you the
+   actual question text, option values, and structure; a screenshot invites misreads on dense or
+   scrollable question sets.
+3. **Target each option by its unique DOM `value`/id**, never by visible position (position shifts
+   with re-renders, randomized option order, or scrolling — the underlying value/id does not).
+4. **After each click, verify with a DIFFERENT signal than the one you used to click.** If you
+   selected an option by its `value`, verify success by reading back its checked-state (e.g. the
+   `checked` property, `aria-checked`, or a fresh DOM readback) — not by trusting the click
+   tool's own return value. Using the same signal to both act and verify can't catch a click that
+   silently landed on the wrong element.
+5. **Before submitting, build a machine-checked answer-key gate**: a script that compares every
+   intended answer against the current DOM state for every question and returns a single
+   pass/fail (e.g. an `allOk` boolean). Do not submit until this gate passes for all items.
+6. **Submit only on the user's explicit go-ahead** — a graded/high-stakes submission is
+   irreversible and falls under the "no destructive actions without explicit approval" ground
+   rule above.
+7. **Confirm the submission from a server-side signal** — a status badge, a server-stamped
+   timestamp, or a confirmation page/receipt — never from the click action alone appearing to
+   succeed.
 
 ## Step 4b — Writing-output mode (posts, replies, short answers, write-ups)
 
@@ -285,5 +317,7 @@ tasks, the deliverable is the cited sources list.
 ## Notes
 - This skill is the general-purpose cousin of a job-apply flow: same stealth engine + arsenal, no
   resume/JD/recruiter machinery. It takes ANY task.
+- New skill → invocable after a Claude Code restart (the registry rescans `.claude/commands/`).
+  Until then, follow these steps inline.
 - The browser here is **fully isolated** from any other stealth stack (its own profile dir; its
   orphan-reaper is scoped to this stack only).
