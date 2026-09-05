@@ -1,0 +1,17 @@
+{
+  "mcpServers": {
+    "stealth-browser": {
+      "type": "stdio",
+      "command": "python3.11",
+      "args": ["web-agent/mcp_server/launch.py"],
+      "env": {
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "SNAPSHOT_V2": "1",
+        "BROWSER_ENGINE": "patchright",
+        "BROWSER_CHANNEL": "chrome",
+        "BROWSER_VISIBLE": "1",
+        "ARSENAL_LOCAL": "1"
+      }
+    }
+  }
+}

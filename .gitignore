@@ -1,0 +1,19 @@
+# per-machine browser state — NEVER commit (cookies, logins, fingerprints, Chrome profiles)
+.session_cache/
+web-agent/.session_cache/
+**/chrome_profile*/
+**/profiles/
+*.cookies.json
+cookies_snapshot.json
+fingerprint_snapshot.json
+# learned-on-device data
+arsenal/arsenal.db
+arsenal/*.db
+# python / editor / os
+__pycache__/
+*.pyc
+*.bak_*
+.DS_Store
+*.log
+wa_cache*/
+.venv/

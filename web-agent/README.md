@@ -1,0 +1,52 @@
+# web-agent — portable autonomous web-task agent
+
+A self-contained copy of the SAF stealth-browser stack + a **local arsenal**, turned into a
+general-purpose autonomous web agent. Give it a task with **`/do`** and it navigates any site/form
+(Patchright + anti-detection + the form-fighting arsenal) to accomplish it — primary use: **finding &
+citing research sources in gatekept library databases.**
+
+## Layout
+```
+<project root>/
+  .mcp.json                      ← registers the stealth-browser MCP (isolated env)
+  .claude/commands/do.md         ← the /do skill (the brain's playbook)
+  arsenal/
+    CUSTOM_FORM_ARSENAL.md       ← the tool-ladder knowledge (read by /do)
+    arsenal.db                   ← on-device learned tactics (created on first write)
+  web-agent/
+    mcp_server/  anti_detection/  applicator/   ← the copied engine
+    requirements.txt
+```
+
+## One-time setup
+The deps are already present in this machine's `python3.11` (shared with the job stack), so it works as-is.
+If you ever move this folder to another machine:
+```bash
+python3.11 -m pip install -r web-agent/requirements.txt
+python3.11 -m patchright install chrome   # or: playwright install chromium
+```
+Then **restart Claude Code in this folder** so it loads `.mcp.json` + the `/do` skill.
+
+## Use
+```
+/do find 5 peer-reviewed sources on a course topic in the school library
+/do <url> extract every faculty member's name + email into a table
+```
+You sign in to any gated site yourself (it never fills logins); it does the searching/extraction/citing.
+
+## Isolation (important)
+This stack is **fully separate** from the job-automation browser:
+- Its own profile dir (`web-agent/.session_cache/chrome_profile`, pinned in `.mcp.json` via
+  `STEALTH_PROFILE_DIR`) → its own Chrome, cookies, logins, tabs. They never merge and can run at once.
+- Its orphan-reaper is **scoped to this stack's own path** — it cannot see or kill the job stack's
+  browsers.
+
+## Arsenal — local, not served
+`ARSENAL_LOCAL=1` makes `query_arsenal` / `append_arsenal` / `record_arsenal_attempt` read & write the
+local `arsenal/arsenal.db` (+ the `.md` ladders), so it learns **on this device** with no server
+dependency. (The served enterjobs-api is intentionally NOT wired here.)
+
+## What it is 
+- **Is:** a relentless general web navigator for legitimate tasks — research, extraction, form-filling,
+  portal navigation, using your own authenticated sessions. in order to aid user when they are not fully available 
+

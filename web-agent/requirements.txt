@@ -1,0 +1,14 @@
+# web-agent — portable stealth-browser MCP (extracted from the SAF job-search stack)
+# Install into the SAME python that .mcp.json invokes (python3.11):
+#   python3.11 -m pip install -r web-agent/requirements.txt
+#   python3.11 -m patchright install chrome   # (or: playwright install chromium)
+pyyaml>=6.0
+requests>=2.31
+httpx>=0.25
+fastmcp>=0.2.0
+patchright>=1.58       # preferred stealth Chromium
+playwright>=1.40       # fallback engine
+browserforge>=1.0      # fingerprint generation
+psutil>=5.9            # system probes + orphan/process isolation checks
+# scrapling is optional (a fetch fallback); install if you want it:
+# scrapling>=0.2
