@@ -35,8 +35,11 @@ by `BROWSER_ENGINE`) and the **channel** (the binary — `chrome` / `chromium` /
 set by `BROWSER_CHANNEL`, where `""` means bundled). `need` is required and is the safety property:
 `persistent` and `cdp` filter to engines that actually have `launch_persistent_context()` /
 `connect_over_cdp()`, which keeps Firefox-based Camoufox out of the two Chromium-only paths.
-`engines.matrix()` prints every (engine, channel) row with `viable`, a reason slug, the resolved
-executable and the install hint. Enumerate it, never remember it:
+A non-Chromium engine is **opt-in only** — Camoufox is reached when `BROWSER_ENGINE` names it
+exactly, never through the fall-through, which is `patchright` then `playwright` (that is what the
+pre-`engines` chain did, and putting Firefox in the fall-through would change the browser family on
+any box with camoufox installed). `engines.matrix()` prints every (engine, channel) row with
+`viable`, a reason slug, the resolved executable and the install hint. Enumerate it, never remember it:
 
 ```bash
 python -c "import sys; sys.path.insert(0,'web-agent'); import engines; [print(r) for r in engines.matrix()]"

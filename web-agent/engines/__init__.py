@@ -36,16 +36,48 @@ reproduces the old behaviour exactly, which is why `need` has no default.
 
 ENGINE SELECTION IS browser_compat's RULE, GENERALISED
 -------------------------------------------------------
-    order   = [BROWSER_ENGINE] + the rest of ENGINE_ORDER
+    order   = [BROWSER_ENGINE, when it names an engine] + CHROMIUM_ORDER
     chosen  = the first entry that is installed AND supports `need`
 
-That is precisely what anti_detection/browser_compat.py has always computed
-(preference first, then camoufox -> patchright -> playwright by availability),
-so the shim is now a thin read of this resolution.
+A NON-CHROMIUM ENGINE IS OPT-IN ONLY.  It enters `order` exactly when the
+preference NAMES IT EXACTLY, and never through the fall-through.  That is the old
+chain restated (ee5f068 anti_detection/browser_compat.py:44-63):
+
+    if PREFERRED_ENGINE == "camoufox" and CAMOUFOX_AVAILABLE:  camoufox
+    elif PATCHRIGHT_AVAILABLE:                                 patchright
+    elif PLAYWRIGHT_AVAILABLE:                                 playwright
+
+Camoufox was reachable ONLY through that first exact-match arm; the availability
+fall-through underneath it was patchright -> playwright with no camoufox in it.
+So a preference that is unset, empty, misspelled or wrongly cased ("",
+" camoufox", "Camoufox", "nonsense") lands on the CHROMIUM cascade.  Putting
+camoufox in the fall-through would, on any box with camoufox installed, start
+FIREFOX where the old chain started Chromium — a different browser family and a
+different persona, flowing straight into browser_compat.BROWSER_ENGINE and
+BrowserPool.start().  CHROMIUM_ORDER is what keeps that from happening.
+
+ONE DECLARED DEVIATION FROM THE OLD CHAIN (flagged, awaiting an explicit ruling)
+--------------------------------------------------------------------------------
+BROWSER_ENGINE=playwright now actually selects Playwright.  The old chain's
+`elif PATCHRIGHT_AVAILABLE:` sat in front of any playwright check, so an explicit
+playwright preference was silently overridden by patchright wherever patchright
+was installed — contradicting browser_compat's own docstring ("playwright" ->
+use standard Playwright).  The spec-gate amendment requires BOTH that
+BROWSER_ENGINE=playwright "resolve as documented" AND that
+`browser_compat.BROWSER_ENGINE == resolve(need="ephemeral").engine.name`, and
+those cannot both hold while the preference is ignored — so it is honoured here.
+This is a Mac-path behaviour change under standing ruling 1: it is declared, not
+slipped in.  To revert to the letter of the old chain, make resolve() treat
+"playwright" the way it treats an unknown name (order = list(CHROMIUM_ORDER));
+nothing else in this package depends on which way that ruling goes.
 
 Availability NEVER depends on a browser BINARY.  A missing chrome.exe changes the
-CHANNEL, never the ENGINE — see channels.order(), which demotes an unfindable
-channel behind 'bundled' instead of dropping it.
+CHANNEL, never the ENGINE — and it does not even REORDER the channels: see
+channels.order(), which always attempts the preferred channel first and keeps
+'bundled' behind it.  Demoting an unfindable channel would silently land the pool
+on bundled Chromium while browser_pool._REAL_CHROME_LOCAL still says "present
+real Chrome's own fingerprint" — a stealth drift only audit_detectability
+catches.  The host's search table informs a REASON line, never the order.
 
 THE LAUNCH PLAN IS DELIBERATELY SHORT
 --------------------------------------
@@ -84,7 +116,7 @@ logger = logging.getLogger(__name__)
 __all__ = [
     "Engine", "ChromiumEngine", "CamoufoxEngine", "PatchrightEngine", "PlaywrightEngine",
     "Resolution", "NoEngineAvailable", "channels", "module_available",
-    "ENGINE_ORDER", "NEEDS", "ENGINES",
+    "ENGINE_ORDER", "CHROMIUM_ORDER", "NEEDS", "ENGINES",
     "get", "all_engines", "matrix", "resolve",
     "preferred_engine_name", "preferred_channel_name", "playwright_channel",
     "log_resolution",
@@ -112,6 +144,15 @@ ENGINES = {
     "patchright": PatchrightEngine(),
     "playwright": PlaywrightEngine(),
 }
+
+#: THE FALL-THROUGH — the engines an unnamed/unknown preference may land on.
+#: Chromium only, in cascade order: ("patchright", "playwright").  The old chain
+#: (ee5f068 browser_compat.py:44-63) reached camoufox ONLY on an exact
+#: `PREFERRED_ENGINE == "camoufox"` match and fell through patchright ->
+#: playwright, so a non-Chromium engine must stay opt-in — see the module
+#: docstring.  Derived from capabilities(), never hand-listed.
+CHROMIUM_ORDER = tuple(n for n in ENGINE_ORDER
+                       if ENGINES[n].capabilities()["browser_family"] == "chromium")
 
 
 class NoEngineAvailable(ImportError):
@@ -141,8 +182,10 @@ def preferred_engine_name() -> str:
     browser_compat has always compared (``os.getenv("BROWSER_ENGINE",
     "patchright") == "camoufox"``).  A value that is not an exact engine name
     (" camoufox", "Camoufox", "", "nonsense") falls into resolve()'s
-    unknown-name branch and lands on the cascade order, which is the same answer
-    the old chain gave for every one of them.
+    unknown-name branch and lands on CHROMIUM_ORDER — patchright then playwright,
+    with camoufox NOT in it.  That is the same answer the old chain gave for every
+    one of those four: its camoufox arm required ``== "camoufox"`` exactly, so
+    none of them could reach Firefox even on a box where camoufox is installed.
     """
     return os.getenv("BROWSER_ENGINE", DEFAULT_ENGINE)
 
@@ -238,11 +281,18 @@ def resolve(need, preferred_engine=None, preferred_channel=None, host=None) -> R
                                       else preferred_channel_name())
 
     reasons = []
-    order = [pref_engine] + [n for n in ENGINE_ORDER if n != pref_engine]
-    if pref_engine not in ENGINES:
+    # The preference (only when it names an engine EXACTLY), then the Chromium
+    # fall-through. A non-Chromium engine never enters via the fall-through —
+    # that is the old chain's `PREFERRED_ENGINE == "camoufox"` exact-match arm,
+    # and skipping it would start Firefox where the old code started Chromium.
+    if pref_engine in ENGINES:
+        order = [pref_engine] + [n for n in CHROMIUM_ORDER if n != pref_engine]
+    else:
         reasons.append(f"BROWSER_ENGINE={pref_engine!r} is not a known engine "
-                       f"({', '.join(ENGINE_ORDER)}); using the cascade order")
-        order = list(ENGINE_ORDER)
+                       f"({', '.join(ENGINE_ORDER)}); using the chromium cascade order "
+                       f"({', '.join(CHROMIUM_ORDER)}) — a non-chromium engine is opt-in "
+                       f"only and needs an exact name")
+        order = list(CHROMIUM_ORDER)
 
     # Audit pass FIRST, in cascade order: every engine that is not installed is
     # named with its install hint even when it sits behind the preferred one, so
@@ -290,13 +340,22 @@ def resolve(need, preferred_engine=None, preferred_channel=None, host=None) -> R
 
 
 def _channel_plan(engine, pref_channel, host, reasons) -> list:
-    """channels.order() plus the reason line for a demotion."""
+    """channels.order(), plus a REASON line when the host cannot find the binary.
+
+    The host's search table is DIAGNOSTIC here, never an input to the order: a
+    channel it cannot find is still attempted first (Playwright keeps its own
+    channel registry and may find what our table missed), and demoting it would
+    silently run bundled Chromium while _REAL_CHROME_LOCAL still promises real
+    Chrome's fingerprint.
+    """
     order = channels.order(engine, pref_channel, host)
-    if order and order[0] != pref_channel and engine.capabilities()["supports_channel"]:
+    if (engine.capabilities()["supports_channel"]
+            and pref_channel in channels.REAL
+            and host is not None and not engine.executable_for(pref_channel, host)):
         reasons.append(
-            f"{engine.name}: channel {pref_channel!r} has no binary on this {host.name} box "
-            f"(host.browser_executable found none) — trying {order[0]!r} first, "
-            f"{pref_channel!r} kept as a fallback")
+            f"{engine.name}: host.browser_executable found no {pref_channel!r} binary on this "
+            f"{host.name} box — attempting it anyway (playwright resolves channels itself), "
+            f"then {channels.BUNDLED!r}")
     return order
 
 

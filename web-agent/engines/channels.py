@@ -19,7 +19,8 @@ not a chain of ifs in the pool.
 
 NO OS BRANCHING LIVES HERE.  Whether a channel's binary exists is answered by
 `hosts.Host.browser_executable(channel)` — the single per-OS search table (see
-web-agent/hosts/base.py).  This module only orders and validates.
+web-agent/hosts/base.py) — and that answer is REPORTING, not ordering: see
+order() for why a missing binary must not reshuffle the attempt list.
 """
 
 CHROME = "chrome"
@@ -72,30 +73,32 @@ def playwright_channel(name):
     return None if normalize(name) == BUNDLED else normalize(name)
 
 
-def valid_for(engine, name) -> bool:
-    """True if `engine` can drive channel `name`."""
-    return normalize(name) in engine.channels()
-
-
-def order(engine, preferred, host) -> list:
+def order(engine, preferred, host=None) -> list:
     """The ordered channels to ATTEMPT for `engine`, most-preferred first.
 
-    Reproduces the pool's historical behaviour exactly: try the preferred
-    channel, then fall back to the bundled browser.  Nothing is ever REMOVED
-    from the list — a channel whose binary `host` can prove absent is DEMOTED
-    behind BUNDLED rather than dropped, so a Chrome installed somewhere the host
-    search table does not know about is still attempted (Playwright has its own
-    channel registry, which may find what our table missed).
+    Reproduces the pool's historical behaviour exactly, and ONLY that: try the
+    preferred channel, then fall back to the bundled browser.
 
-    Returns [BUNDLED] for an engine that has no channel concept (Camoufox).
+        BROWSER_CHANNEL=chrome (or unset)  ->  ['chrome', 'bundled']
+        BROWSER_CHANNEL=''                 ->  ['bundled']
+        an engine with no channel concept  ->  ['bundled']
+
+    THE ORDER NEVER DEPENDS ON `host`.  An earlier draft demoted a channel whose
+    binary `host.browser_executable()` could not find behind BUNDLED.  That is
+    wrong twice over: (1) Playwright/Patchright resolve channels through their
+    own registry, so a Chrome our per-OS search table missed would still have
+    launched, and (2) the demotion would quietly land the pool on bundled
+    Chromium while `browser_pool._REAL_CHROME_LOCAL` (computed from
+    BROWSER_CHANNEL alone) still says "present real Chrome's own fingerprint" —
+    real-Chrome persona on a bundled binary, the exact drift only
+    audit_detectability would catch.  `host` is accepted for signature symmetry
+    with the rest of the layer and is DELIBERATELY unused; the missing-binary
+    fact is reported as a resolve() reason line instead (see _channel_plan).
     """
+    del host                            # diagnostic only — see the docstring
     if not engine.capabilities()["supports_channel"]:
         return [BUNDLED]
     pref = normalize(preferred)
     if pref == BUNDLED:
         return [BUNDLED]
-    if not valid_for(engine, pref):
-        return [BUNDLED, pref]
-    if pref in REAL and host is not None and not engine.executable_for(pref, host):
-        return [BUNDLED, pref]          # demoted: no such binary found on this box
     return [pref, BUNDLED]

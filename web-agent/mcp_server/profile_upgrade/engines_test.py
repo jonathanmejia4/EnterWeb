@@ -66,13 +66,18 @@ class _NoBrowsersHost:
     def browser_executable(self, channel="chrome"): return None
 
 _pr = engines.get("patchright")
-ok("a channel whose binary is missing is DEMOTED behind 'bundled', never dropped",
-   CH.order(_pr, "chrome", _NoBrowsersHost()) == [CH.BUNDLED, "chrome"],
+ok("the preferred channel is tried FIRST, bundled second",
+   CH.order(_pr, "chrome", HOST) == ["chrome", CH.BUNDLED], CH.order(_pr, "chrome", HOST))
+# A demotion behind 'bundled' would land the pool on bundled Chromium while
+# _REAL_CHROME_LOCAL (BROWSER_CHANNEL alone) still promises real Chrome's own
+# fingerprint — real-Chrome persona on a bundled binary. The host's search table
+# is diagnostic only, so the order must not move when it finds nothing.
+ok("the channel order NEVER depends on the host (a missing binary must not demote)",
+   CH.order(_pr, "chrome", _NoBrowsersHost()) == CH.order(_pr, "chrome", HOST)
+   == CH.order(_pr, "chrome") == ["chrome", CH.BUNDLED],
    CH.order(_pr, "chrome", _NoBrowsersHost()))
-ok("a findable channel is tried first, bundled second",
-   CH.order(_pr, "chrome", HOST) == (["chrome", CH.BUNDLED] if HOST.browser_executable("chrome")
-                                     else [CH.BUNDLED, "chrome"]),
-   CH.order(_pr, "chrome", HOST))
+ok("BROWSER_CHANNEL='' orders the bundled browser only",
+   CH.order(_pr, "", HOST) == [CH.BUNDLED])
 ok("camoufox's channel order is always ['bundled']", CH.order(engines.get("camoufox"), "chrome", HOST) == [CH.BUNDLED])
 
 # ── d. matrix(): 3 engines x their channels, every row explained ─────────────
@@ -153,6 +158,12 @@ ok("a bogus BROWSER_ENGINE falls back to the cascade, not a crash",
    _r.engine.name == "patchright" and any("not a known engine" in x for x in _r.reasons))
 _restore_env()
 
+_r = engines.resolve(need="ephemeral", preferred_engine="patchright",
+                     preferred_channel="chrome", host=_NoBrowsersHost())
+ok("a channel with no binary on this box is REPORTED as a reason and reorders nothing",
+   _r.channel == "chrome" and _r.plan[0][1] == ["chrome", CH.BUNDLED]
+   and any("found no 'chrome' binary" in x for x in _r.reasons), _r.reasons[-1])
+
 # ── g. camoufox can NEVER reach the persistent or CDP path ───────────────────
 _real_probe = engines.base.module_available
 engines.base.module_available = lambda name: True if name == "camoufox" else _real_probe(name)
@@ -183,6 +194,38 @@ try:
     ok("chromium engines pass the launch kwargs through untouched",
        _pr.normalize_launch_kwargs({"args": ["--x"]}, headless=True, proxy_url=None)
        == {"args": ["--x"]})
+    # The old chain (ee5f068 browser_compat.py:44-63) reached camoufox ONLY on an
+    # exact `PREFERRED_ENGINE == "camoufox"` match; these four values all fell
+    # through to patchright. If camoufox sat in the fall-through, each would start
+    # FIREFOX instead — a different browser family and persona.
+    for _pref in ("", " camoufox", "Camoufox", "nonsense"):
+        _r = engines.resolve(need="ephemeral", preferred_engine=_pref)
+        ok(f"camoufox INSTALLED but BROWSER_ENGINE={_pref!r} -> patchright, never firefox",
+           _r.engine.name == "patchright", _r.summary())
+finally:
+    engines.base.module_available = _real_probe
+
+# ── g2. a non-chromium engine is OPT-IN, never in the fall-through ───────────
+# The case that would actually launch the wrong browser family: camoufox present,
+# patchright ABSENT. The old chain answered "playwright" for every preference
+# below; camoufox in the fall-through would answer "camoufox" (Firefox).
+engines.base.module_available = (
+    lambda name: {"camoufox": True, "patchright": False}.get(name, _real_probe(name)))
+try:
+    ok("CHROMIUM_ORDER is the chromium engines only, in cascade order",
+       engines.CHROMIUM_ORDER == ("patchright", "playwright"), engines.CHROMIUM_ORDER)
+    for _pref in (None, "", " camoufox", "Camoufox", "nonsense", "playwright"):
+        _r = engines.resolve(need="ephemeral",
+                             **({} if _pref is None else {"preferred_engine": _pref}))
+        ok(f"camoufox present + patchright absent, BROWSER_ENGINE={_pref!r} -> playwright",
+           _r.engine.name == "playwright", _r.summary())
+    _r = engines.resolve(need="ephemeral", preferred_engine="camoufox")
+    ok("...while the EXACT name 'camoufox' still opts in, with playwright behind it",
+       _r.engine.name == "camoufox" and [e.name for e, _ in _r.plan] == ["camoufox", "playwright"],
+       _r.summary())
+    _r = engines.resolve(need="persistent", preferred_engine="camoufox")
+    ok("and need='persistent' still refuses it even when it is the only stealth tier",
+       _r.engine.name == "playwright", _r.summary())
 finally:
     engines.base.module_available = _real_probe
 
@@ -289,14 +332,10 @@ _kw = _pool._build_launch_config(None, "chrome")[1]
 ok("the launch kwargs still carry the load-bearing stealth args",
    "--accept-lang=en-US,en" in _kw["args"] and "--font-render-hinting=none" in _kw["args"]
    and "chromium_sandbox" in _kw and "downloads_path" in _kw)
-ok("_engine_driver() is None before a launch and follows self._playwright after",
-   _pool._engine_driver() is None)
-_pool._engine = engines.get("patchright"); _pool._playwright = "DRIVER"
-ok("_engine_driver() returns self._playwright for a Playwright-shaped engine",
-   _pool._engine_driver() == "DRIVER")
-_pool._engine = engines.get("camoufox"); _pool._driver = (engines.get("camoufox"), "CAMO")
-ok("_engine_driver() returns the camoufox holder for a non-Playwright engine",
-   _pool._engine_driver() == "CAMO")
+ok("the camoufox tier keeps its 'C++ stealth active' marker in the success log",
+   engines.get("camoufox").launch_note() == "C++ stealth active"
+   and engines.get("patchright").launch_note() == "",
+   engines.get("camoufox").launch_note())
 
 print("RESULT:", sum(R), "/", len(R))
 sys.exit(0 if all(R) else 1)

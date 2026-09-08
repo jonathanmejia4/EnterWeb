@@ -51,6 +51,16 @@ class CamoufoxEngine(Engine):
     def install_hint(self) -> str:
         return "pip install camoufox[geoip] && python -m camoufox fetch"
 
+    def launch_note(self) -> str:
+        """Preserves ee5f068's grep marker in the pool's success line.
+
+        start() used to log "Camoufox (Firefox) launched — C++ stealth active";
+        operators grep for that marker to tell the stealth tier apart from a
+        Chromium launch at a glance, so the engine carries the phrase rather than
+        BrowserPool re-growing an engine-name literal.
+        """
+        return "C++ stealth active"
+
     def capabilities(self) -> dict:
         return {
             "stealth_tier": 1,
@@ -110,8 +120,15 @@ class CamoufoxEngine(Engine):
         ['bundled'] for it, so nothing else is ever passed).
         """
         del channel
-        driver.ctx = self.browser_class()(**kwargs)
-        return await driver.ctx.__aenter__()
+        # ENTER FIRST, then store. A failed __aenter__ must leave the holder
+        # EMPTY so stop() never calls __aexit__ on a context manager that never
+        # entered — the old inline code simply dropped the reference
+        # (`self._camoufox_ctx = None`) on a failed launch, and start() calls
+        # engines.stop() on the driver before trying the chromium tier.
+        ctx = self.browser_class()(**kwargs)
+        browser = await ctx.__aenter__()
+        driver.ctx = ctx
+        return browser
 
     async def launch_persistent(self, driver, profile_dir, channel, **kwargs):
         raise NotImplementedError(

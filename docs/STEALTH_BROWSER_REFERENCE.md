@@ -189,11 +189,25 @@ Chromium-only — they called `.chromium.<verb>` directly and never consulted `B
 exactly. A shared, need-less resolution would hand a Firefox driver to a Chromium-only call on any
 box with camoufox installed.
 
+**A non-Chromium engine is opt-in only.** `resolve()` walks `[BROWSER_ENGINE, when it names an
+engine exactly] + CHROMIUM_ORDER` (`patchright`, `playwright`). Camoufox is **never** in the
+fall-through, because the old chain reached it only through `PREFERRED_ENGINE == "camoufox"` and
+fell through `patchright → playwright` underneath. So `BROWSER_ENGINE` unset, `""`, `" camoufox"`,
+`"Camoufox"` or `"nonsense"` all land on Chromium — on a box with camoufox installed, a fall-through
+that included it would start *Firefox* where the old code started Chromium.
+
+*One declared deviation:* `BROWSER_ENGINE=playwright` now actually selects Playwright. The old chain
+checked `elif PATCHRIGHT_AVAILABLE:` first, so an explicit playwright preference was silently
+overridden wherever patchright was installed, contradicting `browser_compat`'s own docstring.
+
 **Engine vs. channel never cross.** Availability is decided by an import probe alone; a missing
-`chrome.exe` changes the **channel**, never the **engine**. `channels.order()` *demotes* a channel
-whose binary the host cannot find behind `bundled` rather than dropping it (Playwright has its own
-channel registry and may find what our table missed). "Where is the binary" is
-`hosts.Host.browser_executable(channel)` — the single per-OS search table, shared with the doctor.
+`chrome.exe` changes the **channel**, never the **engine** — and it does not even reorder the
+channels. `channels.order()` always returns `[preferred, bundled]` regardless of what the host finds:
+Playwright resolves channels through its own registry and may find a binary our table missed, and a
+demotion would land the pool on bundled Chromium while `_REAL_CHROME_LOCAL` still promises real
+Chrome's own fingerprint. A binary the host cannot find is reported as a `resolve()` **reason** line,
+never as a reordering. "Where is the binary" is `hosts.Host.browser_executable(channel)` — the single
+per-OS search table, shared with the doctor.
 
 **Two blocks are byte-preserved on purpose.** `_REAL_CHROME_LOCAL` (browser_pool.py) still reads
 `BROWSER_CHANNEL` directly, because it decides whether the pool presents real Chrome's own

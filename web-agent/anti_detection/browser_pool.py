@@ -973,9 +973,14 @@ class BrowserPool:
                         self._driver = (_engine, _driver)
                     self._browser = _browser
                     self._started = True
+                    # `launch_note()` carries the tier marker the old line had —
+                    # "C++ stealth active" for Camoufox, empty for Chromium — so
+                    # operators can still grep the stealth tier out of the log.
+                    _note = _engine.launch_note()
                     logger.info(
                         f"BrowserPool: {_engine.capabilities()['browser_family']} launched via "
-                        f"{_engine.name} (channel={_used_channel}, "
+                        f"{_engine.name}{' — ' + _note if _note else ''} "
+                        f"(channel={_used_channel}, "
                         f"max_concurrent={MAX_CONCURRENT}, "
                         f"browsers_path={os.getenv('PLAYWRIGHT_BROWSERS_PATH', 'default')})"
                     )
@@ -1177,22 +1182,6 @@ class BrowserPool:
             logger.warning("BrowserPool: Browser disconnected — restarting...")
             self._started = False
             await self.start()
-
-    def _engine_driver(self):
-        """The live driver object for self._engine, or None.
-
-        For the Playwright-shaped engines (Patchright, Playwright) the driver IS
-        self._playwright — stealth_browser and the patch tooling null that
-        attribute directly to force a fresh driver on the next attach, so it
-        stays the single source of truth for them. Camoufox's driver lives in
-        self._driver as an (engine, driver) pair instead — it is not a
-        Playwright object and cannot be stopped the same way.
-        """
-        if self._engine is None:
-            return None
-        if self._engine.driver_is_playwright:
-            return self._playwright
-        return self._driver[1] if self._driver else None
 
     def _build_launch_config(self, proxy_url: Optional[str],
                              channel: Optional[str] = None) -> "tuple[str, dict]":

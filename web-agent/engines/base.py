@@ -88,6 +88,17 @@ class Engine:
         """The exact command that makes available() True. Never empty."""
         raise NotImplementedError
 
+    def launch_note(self) -> str:
+        """A short marker BrowserPool appends to its launch-success log line.
+
+        Empty for the Chromium engines, whose old success line carried nothing
+        extra ("Chromium launched via patchright (...)"). Camoufox overrides it
+        with "C++ stealth active" — the phrase ee5f068's line carried and that
+        operators grep for. It lives here so browser_pool needs no engine-name
+        literal to decide what to print.
+        """
+        return ""
+
     def capabilities(self) -> dict:
         """What this engine can do — the five flags resolve() and doctor read.
 

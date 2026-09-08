@@ -29,13 +29,24 @@ and because it owns two contracts the engines layer deliberately does NOT:
     fallback for non-pool code. Callers rely on that; `engines` must never raise
     at import (its `available()` is a probe), so the raise lives here.
 
-DELIBERATE FIX (recorded, not accidental): `BROWSER_ENGINE=playwright` now
-actually selects Playwright. The old chain honoured only the "camoufox"
-preference — `elif PATCHRIGHT_AVAILABLE:` came before any playwright check — so
-an explicit playwright preference was silently overridden by patchright,
-contradicting the docstring above. Selection now comes from
-`engines.resolve(need="ephemeral")`, which honours the documented preference, so
-the shim and the pool can never disagree about which engine is running.
+DECLARED DEVIATION — flagged for an explicit ruling, not slipped in:
+`BROWSER_ENGINE=playwright` now actually selects Playwright. The old chain
+honoured only the "camoufox" preference — `elif PATCHRIGHT_AVAILABLE:` came
+before any playwright check — so an explicit playwright preference was silently
+overridden by patchright wherever patchright was installed, contradicting the
+docstring above. Selection now comes from `engines.resolve(need="ephemeral")`,
+which honours the documented preference, so the shim and the pool can never
+disagree about which engine is running. This changes the Mac path too (standing
+ruling 1); it is here because the spec-gate amendment requires BOTH that
+BROWSER_ENGINE=playwright "resolve as documented" AND that
+`browser_compat.BROWSER_ENGINE == engines.resolve(need="ephemeral").engine.name`,
+and those cannot both hold while the preference is ignored. The revert is one
+line in engines.resolve() — see "ONE DECLARED DEVIATION" in engines/__init__.py.
+
+NOT a deviation, and the thing this shim must NOT do: camoufox is reachable only
+by an EXACT `BROWSER_ENGINE=camoufox`, never through the availability
+fall-through, which is patchright -> playwright. `engines.CHROMIUM_ORDER` holds
+that line; the `_chromium_name` cascade below is its counterpart here.
 """
 import os
 import sys as _sys
