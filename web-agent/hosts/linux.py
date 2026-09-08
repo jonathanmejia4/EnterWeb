@@ -60,6 +60,11 @@ class LinuxHost(MacHost):
         macOS display convention and does not apply here."""
         return Host.device_scale_factor(self, screen_w)
 
+    def bundled_browsers_root(self) -> Path:
+        """$XDG_CACHE_HOME/ms-playwright (fallback ~/.cache/ms-playwright) —
+        base.Host's rule, which IS the Linux convention."""
+        return Host.bundled_browsers_root(self)
+
     def _browser_candidates(self, channel: str) -> list:
         """Distro package locations; browser_executable() also falls through to
         PATH, which is where google-chrome / chromium normally are."""

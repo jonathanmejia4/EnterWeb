@@ -2,7 +2,7 @@
 # Runs the stealth-browser test suite against THIS checkout's web-agent/ in a throwaway cache.
 # Headless; launches real Chrome on temp profiles; never touches any project's .session_cache.
 #   ./run_tests.sh            all suites (~1 min)
-#   ./run_tests.sh quick      no-browser suites only (signin prefs, dialog classifier)
+#   ./run_tests.sh quick      no-browser suites only (signin prefs, dialog classifier, hosts, engines, doctor)
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PY="${PYTHON:-python3.11}"
@@ -15,7 +15,7 @@ if ! ln -s "$HERE/web-agent" wa_test 2>/dev/null || [ ! -e wa_test/mcp_server/st
   rm -rf wa_test; cp -r "$HERE/web-agent" wa_test; rm -rf wa_test/.session_cache
 fi
 export PYTHONDONTWRITEBYTECODE=1
-QUICK="signin_pref_test dialog_classify_test hosts_test engines_test"
+QUICK="signin_pref_test dialog_classify_test hosts_test engines_test doctor_test"
 ALL="$QUICK pool_test subprofile_test mcp_client_test mcp_cookie_json_test mcp_dialog_test"
 SUITES="$ALL"; [ "${1:-}" = "quick" ] && SUITES="$QUICK"
 fail=0

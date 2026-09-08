@@ -543,6 +543,27 @@ class Host:
         none — browser_executable() falls through to PATH)."""
         return []
 
+    def bundled_browsers_root(self) -> Path:
+        """Where Playwright/Patchright unpack the browsers they download.
+
+        The SECOND per-OS browser table, and the last one: `browser_executable`
+        finds a browser someone INSTALLED, this finds the one the automation
+        package installed for itself (`chromium-<rev>`,
+        `chromium_headless_shell-<rev>`).  The doctor's `headless_shell`
+        instrument reads it to answer "is there anything to fall back to when the
+        real Chrome is missing"; nothing else needs it, and no OS name may leak
+        out of this file to ask.
+
+        `PLAYWRIGHT_BROWSERS_PATH` wins when set (both packages honour it).
+        Default (POSIX/Linux): $XDG_CACHE_HOME/ms-playwright, else
+        ~/.cache/ms-playwright — Playwright's own registry default.
+        """
+        override = os.environ.get("PLAYWRIGHT_BROWSERS_PATH")
+        if override:
+            return Path(override)
+        base = os.environ.get("XDG_CACHE_HOME") or str(Path.home() / ".cache")
+        return Path(base) / "ms-playwright"
+
     # ── identity ─────────────────────────────────────────────────────────────
     def describe(self) -> dict:
         """A flat, JSON-safe description of this host — what `doctor` prints."""
@@ -560,6 +581,7 @@ class Host:
             "copy_lock_names": list(self.copy_lock_names()),
             "posix_mode_bits": self.name != "windows",
             "exec_replaces_process": self.name != "windows",
+            "bundled_browsers_root": str(self.bundled_browsers_root()),
             "clipboard": self.name == "macos",
             "os_file_dialog": self.name == "macos",
         }

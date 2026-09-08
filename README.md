@@ -59,15 +59,23 @@ grep -rn "os.name\|sys.platform\|platform.system" web-agent --include=*.py
 which must return hits only under `web-agent/hosts/` (plus two `os.name` skips inside the tests, for
 the POSIX file-mode assertions NTFS cannot satisfy). Enumerate from that command, not from memory.
 
+Check the box before anything else: `python web-agent/mcp_server/doctor.py` — it prints the eleven
+preflight instruments, the engine x channel matrix and the resolved host, launches nothing, creates
+nothing, and exits 1 if anything is red (every red and yellow carries the exact command that clears
+it). Run bare it will report `state_dir` red with reason `state_dir_unpinned` until the server has
+been started once through `launch.py`, which is the truth: an unpinned run falls through to the
+machine-wide app-data dir. See `docs/STEALTH_BROWSER_REFERENCE.md` §3c.
+
 Run the test suite (headless, throwaway profiles, ~2 min): `./run_tests.sh` (`./run_tests.sh quick`
-for the no-browser suites). Expected: 8 suites, 202 checks, all PASS.
+for the no-browser suites). Expected: `ALL SUITES PASSED`; the suite list is the `QUICK`/`ALL` lines
+in `run_tests.sh`.
 
 ## Layout
 
 ```
 EnterWeb/
   install.sh                 installer / project wiring (see above)
-  run_tests.sh               test runner (8 suites, 202 checks)
+  run_tests.sh               test runner (the suite list is its QUICK/ALL lines)
   requirements.txt           Python deps (+ optional engines commented)
   .mcp.json.example          the server registration (relative launch.py = copy-safe)
   web-agent/                 THE ENGINE (identical in every installed workspace)
@@ -75,7 +83,10 @@ EnterWeb/
                              base.py (POSIX/shared) macos.py windows.py linux.py __init__.py:resolve()
     mcp_server/
       launch.py              self-locating launcher: pins every state path to <project>/web-agent/.session_cache
-      stealth_browser.py     the MCP server (67 tools)
+      _pins.py               that pinning, shared — launch.py creates + pins, doctor.py only pins
+      preflight.py           eleven side-effect-free instruments + the refusal envelope
+      doctor.py              `python web-agent/mcp_server/doctor.py` — the table, the matrix, the host
+      stealth_browser.py     the MCP server (count: `grep -c '^@mcp.tool' web-agent/mcp_server/stealth_browser.py`)
       _security_middleware.py + injection_scan.cjs   ingress screening of page text for prompt injection
       profile_upgrade/       test suites + the history of the profile/dialog upgrade
       PROFILE_UPGRADE_PLAN.md  design + field results of named profiles, attach-by-PID, Chrome dialogs
@@ -105,8 +116,15 @@ EnterWeb/
   `chrome_dialog_click(button)` refuses session-ending buttons unless `force=True`.
 - **Recovery:** `restart_browser` (restores URL, tabs, cookies) → `attach_pid` → only then a server
   reconnect. See `docs/FIELD_NOTES.md` for the failure modes (including the one that needs a reboot).
+- **Preflight / refusal:** before the browser is ever launched the server runs eleven instruments
+  (interpreter, fastmcp line, engine matrix, browser binary, state dir, …). If one of the five
+  REFUSAL instruments is red, the tool does not hang or half-attach — it returns
+  `{refused: true, instrument, reason, observed, remedy}`, and every browser tool keeps returning it
+  until the remedy is applied. `refused` is what tells that apart from `restart_browser`'s
+  `{error: "browser_died", recovery: {...}}`: a refusal is a precondition to FIX, not a browser to
+  restart. Call `doctor` (or run `python web-agent/mcp_server/doctor.py`) for the whole table.
 
-## Tools (67)
+## Tools (`grep -c '^@mcp.tool' web-agent/mcp_server/stealth_browser.py`)
 
 navigation/tabs: `stealth_navigate` `snapshot_page` `list_tabs` `switch_to_tab` `close_tab` `go_back`
 `scroll_page` `scroll_in_region` `wait_for_stability` `take_screenshot` `scrape_page_text` `inspect_dom`
@@ -119,7 +137,7 @@ forms: `fill_field` `click_element` `select_option` `pick_from_dropdown` `pick_a
 `upload_file_drag_drop` `upload_file_via_xhr` `upload_file_os_dialog` · session/profiles:
 `list_profiles` `attach_profile` `save_profile` `set_default_profile` `attach_pid` `cookie_export`
 `cookie_import` `restart_browser` `close_browser` `enable_user_interaction` `chrome_dialogs`
-`chrome_dialog_click` · health: `get_system_health` `audit_detectability` `solve_captcha` ·
+`chrome_dialog_click` · health: `get_system_health` `doctor` `audit_detectability` `solve_captcha` ·
 memory/learning: `remember` `recall_memory` `query_arsenal` `append_arsenal` `record_arsenal_attempt`
 `fetch_skill` `record_application` `check_already_applied` `generate_resume`
 

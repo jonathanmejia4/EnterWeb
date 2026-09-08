@@ -252,6 +252,14 @@ class MacHost(Host):
         'DPR=1 on macOS UA' fingerprint flag."""
         return 2.0 if screen_w >= 1440 else 1.0
 
+    def bundled_browsers_root(self) -> Path:
+        """~/Library/Caches/ms-playwright — Playwright's registry default on
+        macOS (PLAYWRIGHT_BROWSERS_PATH still wins; see base.Host)."""
+        override = os.environ.get("PLAYWRIGHT_BROWSERS_PATH")
+        if override:
+            return Path(override)
+        return Path.home() / "Library" / "Caches" / "ms-playwright"
+
     def _browser_candidates(self, channel: str) -> list:
         """macOS app-bundle paths. Chrome is signed and TCC-trusted for
         camera/mic; the bundled Chromium is unsigned and is not."""

@@ -259,6 +259,15 @@ class WindowsHost(Host):
             logger.debug("BrowserPool: GetDpiForSystem failed (%s) — using DPR=1.0", exc)
             return 1.0
 
+    def bundled_browsers_root(self) -> Path:
+        r"""%LOCALAPPDATA%\ms-playwright — Playwright's registry default on
+        Windows (PLAYWRIGHT_BROWSERS_PATH still wins; see base.Host)."""
+        override = os.environ.get("PLAYWRIGHT_BROWSERS_PATH")
+        if override:
+            return Path(override)
+        base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+        return Path(base) / "ms-playwright"
+
     def _browser_candidates(self, channel: str) -> list:
         """The Windows install locations, most-preferred first: per-machine
         64-bit, per-machine 32-bit, then the per-user install under LOCALAPPDATA

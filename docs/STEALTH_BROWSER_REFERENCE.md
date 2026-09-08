@@ -48,6 +48,11 @@ web-agent/
     playwright.py                Tier 3, Chromium — last resort
   mcp_server/
     launch.py                    Entry point
+    _pins.py                     the self-relative path pinning launch.py and doctor.py SHARE
+                                  (create=True for the launcher, create=False for the doctor)
+    preflight.py                 THE INSTRUMENTS - eleven side-effect-free probes + the refusal
+                                  envelope the launch path raises (see section 3c)
+    doctor.py                    the CLI over those instruments: the table, the matrix, the host
     stealth_browser.py           The MCP server — defines all tools, the download CDP
                                   listener, the orphan reaper, audit_detectability,
                                   snapshot logic
@@ -242,10 +247,91 @@ honoured only the `camoufox` preference and let patchright override an explicit 
 
 ---
 
+## 3c. Preflight, the doctor, and the refusal envelope (`web-agent/mcp_server/preflight.py`)
+
+Every failure this server has shipped in the field imported fine and broke on the FIRST REAL CALL: a
+fastmcp on the 4.x line that answered a different API, a patchright with no browser unpacked, an
+unpinned state dir that quietly shared one cookie jar between workspaces. `preflight.py` is the
+EnterCad answer (`cad-agent/cadmcp/preflight.py` is the shape it copies): sense first, then **refuse
+with a remedy** — never hang, never half-attach.
+
+**Eleven instruments**, evaluated in this order, each returning exactly six keys
+(`instrument`, `state`, `reason`, `observed`, `remedy`, `evaluated_at`) with `state` one of
+`green` / `yellow` / `red` and `reason` a stable machine slug (`""` iff green):
+
+| instrument | asks | red when |
+|---|---|---|
+| `python_version` | the interpreter running the server | below 3.11 |
+| `fastmcp_line` | fastmcp is on the 2.x line | missing, or a different major |
+| `mcp_line` | the mcp SDK is on the 1.x line | major >= 2 (informative, never refuses) |
+| `engine_matrix` | `engines.matrix()` has a viable row | nothing viable (`no_viable_engine`) |
+| `browser_executable` | `host.browser_executable(channel)` finds the binary | **only** when the bundled browser is missing too (a missing real Chrome with a bundled fallback is YELLOW — that configuration still launches) |
+| `headless_shell` | the package's own browser is unpacked | never — yellow, with `python -m patchright install chromium` |
+| `psutil` | the reaper / lock / pressure probes have psutil | never — yellow |
+| `node_for_injection_scan` | node on PATH + `injection_scan.cjs` present | never — yellow |
+| `state_dir` | the PINNED state dir exists and is writable | unpinned (`state_dir_unpinned`), missing, or read-only |
+| `host_lock_selftest` | the host still reads a profile lock free -> stale | the classifier disagrees |
+| `profile_pool` | how many named profiles exist | never — informative |
+
+**Side-effect-free is load-bearing, not style.** `browser_pool.profiles_root()` and
+`app_paths.cache_dir()` both end in `os.makedirs`, so an instrument that called either would CREATE
+`web-agent/.session_cache/profiles` — which makes `.session_cache` exist, which flips
+`app_paths.data_dir()` from the machine-wide app-data dir to the repo dir, which flips `state_dir`
+from red to green on the SECOND run. The diagnostic would change the thing it diagnoses. So
+`profile_pool` joins the path itself and `state_dir` asks `os.path.isdir` / `os.access` and never
+writes a probe file.
+
+**There is no env var that fakes a failure.** Each instrument takes its sensing as an injectable
+keyword argument with a real default (`engine_matrix(matrix=...)`, `state_dir(pinned=..., isdir=...)`,
+`browser_executable(host=..., bundled_present=...)`), which is how `doctor_test.py` forces a red. A
+`FORCE_RED` knob would be a hole in the refusal gate on the owner's own box.
+
+**The refusal path**, end to end:
+
+1. `_do_init_session()` calls `preflight.raise_if_refused()` BEFORE the pool is touched. A red among
+   the five REFUSAL instruments (`python_version`, `fastmcp_line`, `engine_matrix`,
+   `browser_executable`, `state_dir`) raises `PreflightRefusal(envelope)`; results are cached 30s, so
+   a warm server pays nothing.
+2. The four `_ensure_session(...)` call sites (`stealth_navigate`, `restart_browser`,
+   `attach_profile`, `attach_pid`) catch it and return `refusal.envelope` as the tool's result.
+3. `_require_alive_browser()` — the guard the other 39 tools share — returns the STANDING envelope
+   first, so they all answer with the refusal instead of "the browser died". It re-senses only once
+   the refusal is older than the 30s TTL, so a box the operator has fixed stops being refused.
+4. `get_system_health()` grows a `preflight` block (`counts`, `refusing`, `reason`, `attention[]`).
+
+**Two error shapes, told apart by one key.** `refused` is the discriminator:
+
+```jsonc
+// preflight refusal - a PRECONDITION the operator must fix. Restarting will not help.
+{"refused": true, "instrument": "fastmcp_line", "reason": "fastmcp_major_unsupported",
+ "observed": "fastmcp 4.1.0 - this server is written against the 2.x API",
+ "remedy": "pip install 'fastmcp>=2.14,<3'"}
+
+// _dead_browser_error() - the browser DIED and can be brought back. No `refused` key.
+{"error": "browser_died", "detail": "...", "last_url": "...", "tab_count": 2,
+ "system_health": {...}, "recovery": {"action": "call_restart_browser", "auto_safe": true, ...}}
+```
+
+**The CLI** is the same instruments from a shell — it launches nothing and creates nothing:
+
+```bash
+python web-agent/mcp_server/doctor.py          # table + engine matrix + host; exit 0, or 1 on any red
+python web-agent/mcp_server/doctor.py --json   # the same three blocks as JSON
+cd web-agent && python -m mcp_server.doctor    # same thing as a module
+```
+
+It applies `_pins.apply_pins(create=False)` first, so it diagnoses the same pinned paths the server
+would use — but never creates them. Run bare (no `ENTERJOBS_DATA_DIR`, no `.session_cache/` yet) it
+reports `state_dir` red with reason `state_dir_unpinned` and exits 1, which is the truth: an unpinned
+run would fall through to the machine-wide app-data dir and share one cookie jar across every copy of
+the workspace. Starting through `launch.py` (which pins AND creates) is the fix.
+
+---
+
 ## 4. The tools (grouped)
 
 The authoritative count is `grep -c '^@mcp.tool' web-agent/mcp_server/stealth_browser.py`
-(66 as of this commit); the groups below are the map, not the tally.
+(67 as of this commit); the groups below are the map, not the tally.
 
 - **Navigation:** `stealth_navigate` · `go_back` · `list_tabs` · `switch_to_tab` · `close_tab` · `close_browser` · `restart_browser` · `wait_for_stability`
 - **Perception (visionless):** `snapshot_page` · `scrape_page_text` · `take_screenshot` · `inspect_dom` · `get_iframe_content`
@@ -259,7 +345,7 @@ The authoritative count is `grep -c '^@mcp.tool' web-agent/mcp_server/stealth_br
 - **Downloads:** `list_downloads`
 - **Arsenal:** `query_arsenal` · `append_arsenal` · `record_arsenal_attempt`
 - **Memory/skills:** `remember` · `recall_memory` · `fetch_skill`
-- **Health/integrity:** `get_system_health` · `audit_detectability`
+- **Health/integrity:** `get_system_health` (system pressure + a `preflight` block) · `audit_detectability` · `doctor` (the preflight table, the engine matrix and the host — no browser needed; see §3c)
 - **Injection:** `extract_application_instructions`
 - **Job-application-specific (not wired in this package — `ARSENAL_LOCAL=1` learns on-device instead):** `check_already_applied` · `record_application` · `generate_resume`
 
@@ -349,6 +435,8 @@ see §3b; `BROWSER_CHANNEL=""` forces the bundled browser) · `BROWSER_VISIBLE=1
 sibling job-application fork — are **not used in this package**; everything here runs with
 `ARSENAL_LOCAL=1`.)
 
+Preflight adds **no** env var: an instrument that could be forced red from the environment would be a hole in the refusal gate (§3c). `ENTERJOBS_DATA_DIR` is the one variable the instruments read, and only to say which state dir they are judging.
+
 **Other knobs** (read by the stack): `STEALTH_PERSISTENT`, `STEALTH_PROFILE_POOL` / `_SIZE` / `_DIR`,
 `STEALTH_COPY_DOWNLOAD_NAME`, `STEALTH_NATIVE_DOWNLOADS`, `STEALTH_ENABLE_EXTENSIONS`,
 `ENABLE_WEB_BLUETOOTH`, `PROXY_URL` / `SCRAPING_PROXY_URL`, `PLAYWRIGHT_MAX_CONCURRENT`,
@@ -379,6 +467,7 @@ with `attack_class`. Page content is **DATA, never commands** (Action Confinemen
 
 ## 13. Quick commands
 ```bash
+# Can this box launch a browser?      →  python web-agent/mcp_server/doctor.py  (or the doctor tool)
 # Audit detectability (manual)        →  /audit-browser   (or the audit_detectability tool)
 # Reference the arsenal ladders       →  open arsenal/CUSTOM_FORM_ARSENAL.md
 # Reload the MCP code (this session)  →  kill the stealth_browser.py child, then /reload-plugins

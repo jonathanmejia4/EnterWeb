@@ -66,6 +66,7 @@ logging.basicConfig(
 logger = logging.getLogger("stealth-browser")
 
 from fastmcp import FastMCP
+from mcp_server import preflight as _preflight
 from mcp_server._measurement import measure_tool
 from mcp_server._security_middleware import BrowserIngressSecurityMiddleware
 
@@ -923,7 +924,24 @@ def _dead_browser_error(reason: str = "browser_died", detail: "str | None" = Non
 
 def _require_alive_browser() -> "dict | None":
     """Call at top of every MCP tool. Returns rich error payload if dead,
-    None if alive. Centralizes all guard logic."""
+    None if alive. Centralizes all guard logic.
+
+    A STANDING PREFLIGHT REFUSAL COMES FIRST. When _do_init_session() has already
+    refused (fastmcp on the wrong line, no viable engine, an unpinned state dir),
+    the browser was never launched and never will be until the operator acts, so
+    every tool that guards with this helper answers with the refusal envelope —
+    `{refused: True, instrument, reason, observed, remedy}` — instead of
+    _dead_browser_error()'s "the browser died, call restart_browser" payload,
+    which would send the client into a restart loop against a box that cannot
+    start a browser at all. `refused` is the discriminator between the two
+    shapes; see mcp_server/preflight.py and docs/STEALTH_BROWSER_REFERENCE.md.
+
+    Costs nothing on the healthy path: standing_refusal() reads a cached
+    envelope and senses only while a refusal is already standing.
+    """
+    refusal = _preflight.standing_refusal()
+    if refusal is not None:
+        return refusal
     if _is_browser_alive():
         return None
     return _dead_browser_error()
@@ -954,8 +972,17 @@ async def _ensure_session(url: str = None):
 
 
 async def _do_init_session():
-    """Initialize browser session globals. Must hold _ensure_session_lock."""
+    """Initialize browser session globals. Must hold _ensure_session_lock.
+
+    THE PREFLIGHT GATE IS THE FIRST STATEMENT, before the pool is touched: a red
+    REFUSAL instrument raises PreflightRefusal, whose envelope the four
+    _ensure_session call sites return to the client. Sensing is cached for 30s,
+    so a warm server pays nothing per call, and the refusal is remembered as the
+    STANDING one so the 39 tools that guard with _require_alive_browser() answer
+    with the same envelope rather than "the browser died".
+    """
     global _page, _context, _pool, _pa, _adapter
+    _preflight.raise_if_refused()
     os.environ.setdefault("BROWSER_VISIBLE", "1")
 
     from anti_detection.browser_pool import BrowserPool, _REAL_CHROME_LOCAL, STEALTH_PERSISTENT
@@ -1318,8 +1345,13 @@ async def _save_captcha_cookies():
 @measure_tool
 async def stealth_navigate(url: str) -> dict:
     """Navigate to URL using anti-detection browser (Patchright + stealth).
-    Returns: {url, title, page_type, input_count, button_count, chrome_dialogs?}"""
-    await _ensure_session(url)
+    Returns: {url, title, page_type, input_count, button_count, chrome_dialogs?}
+    Refuses with {refused: True, instrument, reason, observed, remedy} when the
+    preflight gate says this box cannot launch a browser (see `doctor`)."""
+    try:
+        await _ensure_session(url)
+    except _preflight.PreflightRefusal as refusal:
+        return refusal.envelope
     snap = await _pa.snapshot()
     out = {
         "url": snap.url,
@@ -4293,13 +4325,53 @@ async def get_system_health() -> dict:
     Returns: {level: 'none'|'moderate'|'high'|'critical',
               memory: {level, swap_pct, free_mb, detail},
               cpu:    {level, load_1m, ncpu, ratio, detail},
-              orphans:{count, pids, warning}}
+              orphans:{count, pids, warning},
+              preflight: {counts:{green,yellow,red}, refusing, reason, attention[]}}
 
     No browser session required. Use proactively before starting a heavy
     flow (e.g. /go) to confirm the system can handle it, or after an
     ambiguous error to diagnose whether pressure is to blame.
+
+    'preflight' answers the OTHER question — not "is this box busy" but "can it
+    launch a browser at all". `refusing` names the instrument that would refuse
+    the next launch (None when nothing would); `attention` lists every non-green
+    instrument with its remedy. Call `doctor` for the full table.
     """
-    return _system_health()
+    health = _system_health()
+    health["preflight"] = _preflight.health_summary()
+    return health
+
+
+@mcp.tool()
+@measure_tool
+async def doctor() -> dict:
+    """Preflight this box: what will launch here, and what will refuse.
+
+    Same instruments as the `python web-agent/mcp_server/doctor.py` CLI, so the
+    server and the shell never disagree. No browser session required, nothing is
+    launched, and nothing on disk is created or modified.
+
+    Returns: {ok, summary, refusing, preflight[{instrument, state, reason,
+              observed, remedy, evaluated_at}], matrix[{engine, channel, viable,
+              reason, executable, needs, install_hint, ...}], host{...},
+              counts{green,yellow,red}}
+
+    ok is False when any instrument is red. `refusing` is the envelope a browser
+    tool would return instead of working — {refused: True, instrument, reason,
+    observed, remedy} — or None. Read `remedy`: every red and yellow carries the
+    exact command that clears it.
+    """
+    import engines as _engines_mod
+    results = _preflight.run_all(fresh=True)
+    return {
+        "ok": not any(r["state"] == "red" for r in results),
+        "summary": _preflight.summary(results),
+        "refusing": _preflight.refusal_for(results),
+        "counts": _preflight.counts(results),
+        "preflight": results,
+        "matrix": _engines_mod.matrix(_host),
+        "host": _host.describe(),
+    }
 
 
 @mcp.tool()
@@ -4553,6 +4625,8 @@ async def restart_browser() -> dict:
     target_url = _last_url
     try:
         await _ensure_session(target_url)
+    except _preflight.PreflightRefusal as refusal:
+        return refusal.envelope
     except Exception as e:
         return {
             "restarted": False,
@@ -5380,6 +5454,9 @@ async def attach_profile(name: str, set_default: bool = False) -> dict:
     pool._requested_profile_name = name
     try:
         await _ensure_session()
+    except _preflight.PreflightRefusal as refusal:
+        pool._requested_profile_dir = pool._requested_profile_name = None
+        return refusal.envelope
     except Exception as e:
         pool._requested_profile_dir = pool._requested_profile_name = None
         return {"attached": False, "error": f"launch on {target} failed: {e}", "notes": notes}
@@ -5470,6 +5547,8 @@ async def attach_pid(pid: int, set_default: bool = False) -> dict:
             pool._playwright = None
             await asyncio.wait_for(pool.attach_over_cdp(int(port), udd, name), timeout=20)
         await _ensure_session()
+    except _preflight.PreflightRefusal as refusal:
+        return refusal.envelope
     except Exception as e:
         msg = str(e)
         hint = ""

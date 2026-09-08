@@ -64,6 +64,13 @@ python3.11 -m patchright install chrome   # or: playwright install chromium
 ```
 Then **restart Claude Code in this folder** so it loads `.mcp.json` + the `/do` skill.
 
+Check the box first: `python web-agent/mcp_server/doctor.py` (or the `doctor` tool) prints eleven
+preflight instruments, the engine x channel matrix and the resolved host, launches nothing, creates
+nothing, and exits 1 on any red — each red and yellow carries the exact command that clears it. Those
+same instruments gate the launch path: if one of the five refusal instruments is red, a browser tool
+returns `{refused: true, instrument, reason, observed, remedy}` instead of hanging or half-attaching
+(`refused` is what distinguishes it from the "browser died, call restart_browser" payload).
+
 ## Use
 ```
 /do find 5 peer-reviewed sources on a course topic in the school library
