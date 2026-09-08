@@ -44,6 +44,12 @@ from hosts import resolve as _resolve_host
 
 _host = _resolve_host()   # resolved ONCE per process; see web-agent/hosts/__init__.py
 
+# ── the engine layer: the engine x channel matrix this module used to inline ──
+# `engines` lives at web-agent/engines (same defensive sys.path insert as above).
+# Every "which package launches which binary, and what do we fall back to"
+# question is answered by engines.resolve(need=...) — see web-agent/engines/.
+import engines as _engines
+
 # BrowserForge: realistic browser fingerprint generation.
 # Graceful fallback — all existing behaviour is preserved if the package is absent.
 try:
@@ -848,7 +854,15 @@ class BrowserPool:
         self._semaphore: asyncio.Semaphore = asyncio.Semaphore(MAX_CONCURRENT)
         self._persistent_context_count: int = 0  # tracks live persistent contexts
         self._playwright = None
-        self._camoufox_ctx = None
+        # The resolved Engine, plus — for a NON-Playwright engine (Camoufox) —
+        # an (engine, driver) pair for its context-manager driver. A
+        # Playwright-shaped driver stays in self._playwright: stealth_browser
+        # and the patch tooling null THAT attribute directly to force a fresh
+        # driver on the next attach, and that must keep working. The two slots
+        # are independent because a process can hold a Camoufox ephemeral
+        # browser and a chromium-only persistent context at the same time.
+        self._engine = None
+        self._driver = None
         self._browser = None
         self._started: bool = False
         self._start_lock: asyncio.Lock = asyncio.Lock()
@@ -904,12 +918,6 @@ class BrowserPool:
                 return
 
             try:
-                from anti_detection.browser_compat import (
-                    BROWSER_ENGINE,
-                    CAMOUFOX_AVAILABLE,
-                    PATCHRIGHT_AVAILABLE,
-                )
-
                 try:
                     from anti_detection.mysterium_proxy import get_dynamic_proxy_url
                     proxy_url = get_dynamic_proxy_url()
@@ -917,64 +925,63 @@ class BrowserPool:
                     proxy_url = os.getenv("SCRAPING_PROXY_URL") or os.getenv("PROXY_URL")
                 self._launched_proxy_url = proxy_url
 
-                # --- Tier 1: Camoufox (Firefox, C++ fingerprint spoofing) ---
-                if BROWSER_ENGINE == "camoufox" and CAMOUFOX_AVAILABLE:
-                    try:
-                        from camoufox.async_api import AsyncCamoufox
+                # The engine x channel matrix, resolved ONCE and logged with its
+                # reasons. need="ephemeral" is the widest need — every engine can
+                # launch() — so this is the only path Camoufox can ever reach; the
+                # persistent + CDP paths resolve their own, narrower needs, which
+                # is what keeps a Firefox driver out of the Chromium-only APIs.
+                # The plan reproduces the old inline cascade exactly: Camoufox
+                # first when it is preferred and installed, falling through to the
+                # Chromium engine on a launch failure, and each engine trying its
+                # preferred channel before the bundled browser.
+                resolution = _engines.resolve(need="ephemeral", host=_host)
+                _engines.log_resolution(resolution, logger)
 
-                        self._camoufox_ctx = AsyncCamoufox(
-                            headless=HEADLESS,
-                            proxy={"server": proxy_url} if proxy_url else None,
-                        )
-                        self._browser = await self._camoufox_ctx.__aenter__()
-                        self._started = True
-                        logger.info(
-                            "BrowserPool: Camoufox (Firefox) launched — C++ stealth active "
-                            f"(max_concurrent={MAX_CONCURRENT})"
-                        )
-                        return
-                    except Exception as e:
-                        fallback_engine = "patchright" if PATCHRIGHT_AVAILABLE else "playwright"
-                        logger.warning(
-                            "BrowserPool: Camoufox launch failed, falling back to %s: %s",
-                            fallback_engine,
-                            e,
-                        )
-                        self._camoufox_ctx = None
-                        self._browser = None
-
-                # --- Tier 2/3: Patchright (Chromium) or Playwright (Chromium) ---
-                from anti_detection.browser_compat import async_playwright
-
-                self._playwright = await async_playwright().start()
                 # OS-window sizing: keep the Chromium window from overflowing
                 # small laptop screens. Width/height = viewport + chrome margin
                 # (titlebar + tabs + address bar). Position offset (+20,+20)
                 # keeps the window off the screen edge so the user can grab the
                 # titlebar.
-                _channel, _launch_kwargs = self._build_launch_config(proxy_url)
-                if _channel:
-                    try:
-                        self._browser = await self._playwright.chromium.launch(
-                            channel=_channel, **_launch_kwargs
-                        )
-                        logger.info("BrowserPool: launched real Chrome (channel=%s)", _channel)
-                    except Exception as e:
-                        logger.warning(
-                            "BrowserPool: channel=%s launch failed (%s); "
-                            "falling back to bundled Chromium",
-                            _channel,
-                            e,
-                        )
-                        self._browser = await self._playwright.chromium.launch(**_launch_kwargs)
-                else:
-                    self._browser = await self._playwright.chromium.launch(**_launch_kwargs)
-                self._started = True
-                logger.info(
-                    f"BrowserPool: Chromium launched via {BROWSER_ENGINE} "
-                    f"(max_concurrent={MAX_CONCURRENT}, "
-                    f"browsers_path={os.getenv('PLAYWRIGHT_BROWSERS_PATH', 'default')})"
-                )
+                _launch_kwargs = self._build_launch_config(proxy_url, resolution.channel)[1]
+
+                last_error = None
+                for _engine, _plan_channels in resolution.plan:
+                    _driver = await _engine.start()
+                    _browser = None
+                    _used_channel = None
+                    for _ch in _plan_channels:
+                        _kwargs = _engine.normalize_launch_kwargs(
+                            _launch_kwargs, headless=HEADLESS, proxy_url=proxy_url)
+                        try:
+                            _browser = await _engine.launch(_driver, _ch, **_kwargs)
+                            _used_channel = _ch
+                            break
+                        except Exception as e:
+                            last_error = e
+                            _next = resolution.next_after(_engine, _ch)
+                            logger.warning(
+                                "BrowserPool: %s launch (channel=%s) failed (%s); falling back to %s",
+                                _engine.name, _ch, e,
+                                f"{_next[0]}/{_next[1]}" if _next else "nothing left to try")
+                    if _browser is None:
+                        await _engine.stop(_driver)
+                        continue
+                    self._engine = _engine
+                    if _engine.driver_is_playwright:
+                        self._playwright = _driver
+                    else:
+                        self._driver = (_engine, _driver)
+                    self._browser = _browser
+                    self._started = True
+                    logger.info(
+                        f"BrowserPool: {_engine.capabilities()['browser_family']} launched via "
+                        f"{_engine.name} (channel={_used_channel}, "
+                        f"max_concurrent={MAX_CONCURRENT}, "
+                        f"browsers_path={os.getenv('PLAYWRIGHT_BROWSERS_PATH', 'default')})"
+                    )
+                    return
+                raise last_error if last_error is not None else _engines.NoEngineAvailable(
+                    f"no engine in the resolved plan could launch: {resolution.summary()}")
 
             except ImportError:
                 logger.error(
@@ -1013,18 +1020,29 @@ class BrowserPool:
                 logger.warning(f"BrowserPool: Error closing browser: {e}")
             self._browser = None
 
-        if self._camoufox_ctx is not None:
+        # The engine owns its driver's shutdown: __aexit__ for Camoufox's
+        # context manager, Playwright's .stop() for the chromium engines. BOTH
+        # slots are drained — the old code stopped whichever one it found first
+        # and leaked the other if a process held one of each.
+        if self._driver is not None:
+            _eng, _drv = self._driver
             try:
-                await self._camoufox_ctx.__aexit__(None, None, None)
+                await _eng.stop(_drv)
             except Exception as e:
-                logger.warning(f"BrowserPool: Error stopping Camoufox: {e}")
-            self._camoufox_ctx = None
-        elif self._playwright:
+                logger.warning(f"BrowserPool: Error stopping {_eng.name}: {e}")
+            self._driver = None
+        if self._playwright:
+            _eng = self._engine if (self._engine is not None
+                                    and self._engine.driver_is_playwright) else None
             try:
-                await self._playwright.stop()
+                if _eng is not None:
+                    await _eng.stop(self._playwright)
+                else:
+                    await self._playwright.stop()
             except Exception as e:
                 logger.warning(f"BrowserPool: Error stopping playwright: {e}")
             self._playwright = None
+        self._engine = None
 
         self._started = False
         logger.info("BrowserPool: Shutdown complete")
@@ -1160,12 +1178,36 @@ class BrowserPool:
             self._started = False
             await self.start()
 
-    def _build_launch_config(self, proxy_url: Optional[str]) -> "tuple[Optional[str], dict]":
+    def _engine_driver(self):
+        """The live driver object for self._engine, or None.
+
+        For the Playwright-shaped engines (Patchright, Playwright) the driver IS
+        self._playwright — stealth_browser and the patch tooling null that
+        attribute directly to force a fresh driver on the next attach, so it
+        stays the single source of truth for them. Camoufox's driver lives in
+        self._driver as an (engine, driver) pair instead — it is not a
+        Playwright object and cannot be stopped the same way.
+        """
+        if self._engine is None:
+            return None
+        if self._engine.driver_is_playwright:
+            return self._playwright
+        return self._driver[1] if self._driver else None
+
+    def _build_launch_config(self, proxy_url: Optional[str],
+                             channel: Optional[str] = None) -> "tuple[str, dict]":
         """Build (channel, launch_kwargs) for Chromium — single source of truth
         shared by start() (ephemeral browser) and the persistent-profile launch.
 
-        Returns the resolved channel (or None for bundled) and the kwargs dict
-        of headless/args/proxy/downloads_path. launch_persistent_context()
+        `channel` is an engines CHANNEL NAME ('chrome' | 'chromium' | 'msedge' |
+        'bundled'); None means "whatever BROWSER_CHANNEL prefers", which is what
+        engines.preferred_channel_name() computes — identical to the
+        os.getenv("BROWSER_CHANNEL", "chrome") this used to read inline, with ""
+        still meaning the bundled browser. engines.playwright_channel() turns
+        'bundled' back into None at the launch boundary.
+
+        Returns that channel name and the kwargs dict of
+        headless/args/proxy/downloads_path. launch_persistent_context()
         accepts the same launch kwargs, so it can spread this dict directly.
         """
         vp_w = _LAUNCH_VP["width"]
@@ -1178,7 +1220,7 @@ class BrowserPool:
         # camera grant to Google Chrome. Real Chrome is also less
         # detectable (Patchright recommends it). BROWSER_CHANNEL="" (empty)
         # forces the bundled-Chromium path.
-        _channel = os.getenv("BROWSER_CHANNEL", "chrome").strip() or None
+        _channel = channel if channel is not None else _engines.preferred_channel_name()
         # Stealth-positive / harmless flags — always applied.
         # DO NOT try to strip --disable-blink-features=AutomationControlled.
         # Patchright's driver injects it UNCONDITIONALLY (chromiumSwitches.js), and on
@@ -1291,9 +1333,17 @@ class BrowserPool:
         if self._persistent_chrome_context is not None:
             return self._persistent_chrome_context
 
-        from anti_detection.browser_compat import async_playwright
+        # need="persistent" filters the matrix to engines whose
+        # capabilities()['supports_persistent_context'] is True — i.e. Chromium
+        # only. This path has ALWAYS been Chromium-only (it called
+        # .chromium.launch_persistent_context directly and never consulted
+        # BROWSER_ENGINE), so resolving the narrower need is what preserves that.
+        resolution = _engines.resolve(need="persistent", host=_host)
+        _engines.log_resolution(resolution, logger)
+        _engine = resolution.engine
         if self._playwright is None:
-            self._playwright = await async_playwright().start()
+            self._playwright = await _engine.start()
+        self._engine = _engine
 
         try:
             from anti_detection.mysterium_proxy import get_dynamic_proxy_url
@@ -1372,7 +1422,7 @@ class BrowserPool:
         # the sub-profile Chrome will run (seeding a stray Default beside "Profile 2" helps nothing).
         _mark_profile_clean(profile_dir, profile_directory or "Default")
 
-        _channel, launch_kwargs = self._build_launch_config(proxy_url)
+        launch_kwargs = self._build_launch_config(proxy_url, resolution.channel)[1]
         # --restore-last-session reopens the prior tabs natively on launch.
         launch_kwargs = dict(launch_kwargs)
         launch_kwargs["args"] = list(launch_kwargs.get("args", [])) + ["--restore-last-session"]
@@ -1393,21 +1443,23 @@ class BrowserPool:
         )
         merged = {**launch_kwargs, **context_kwargs}
 
-        async def _do_launch(channel):
-            return await self._playwright.chromium.launch_persistent_context(
-                profile_dir, channel=channel, **merged
-            ) if channel else await self._playwright.chromium.launch_persistent_context(
-                profile_dir, **merged
-            )
-
-        try:
-            context = await _do_launch(_channel)
-            logger.info("BrowserPool: launched PERSISTENT Chrome profile at %s (channel=%s)",
-                        profile_dir, _channel)
-        except Exception as e:
-            logger.warning("BrowserPool: persistent launch (channel=%s) failed (%s); "
-                           "retrying bundled Chromium", _channel, e)
-            context = await _do_launch(None)
+        # The resolved channel order for this engine — ['chrome', 'bundled'] by
+        # default: try the real binary, fall back to the bundled one, and let the
+        # LAST failure propagate (exactly what the old two-step try/except did).
+        _plan_channels = resolution.plan[0][1]
+        context = None
+        for _i, _ch in enumerate(_plan_channels):
+            try:
+                context = await _engine.launch_persistent(
+                    self._playwright, profile_dir, _ch, **merged)
+                logger.info("BrowserPool: launched PERSISTENT Chrome profile at %s (channel=%s)",
+                            profile_dir, _ch)
+                break
+            except Exception as e:
+                if _i + 1 >= len(_plan_channels):
+                    raise
+                logger.warning("BrowserPool: persistent launch (channel=%s) failed (%s); "
+                               "retrying %s", _ch, e, _plan_channels[_i + 1])
         await context.add_init_script(STEALTH_INIT_SCRIPT)
 
         # Null our cached ref when the context closes (direct close via the MCP
@@ -1438,10 +1490,16 @@ class BrowserPool:
         with, see record_launch). Returns its default context, now stored as the persistent
         context so the normal MCP init path wires listeners onto it. We only ever DISCONNECT from
         a browser we attached to — never close it."""
-        from anti_detection.browser_compat import async_playwright
+        # need="cdp" filters the matrix to engines whose
+        # capabilities()['supports_cdp_attach'] is True — Chromium only, which is
+        # what this path has always required (Camoufox exposes no CDP endpoint).
+        resolution = _engines.resolve(need="cdp", host=_host)
+        _engines.log_resolution(resolution, logger)
+        _engine = resolution.engine
         if self._playwright is None:
-            self._playwright = await async_playwright().start()
-        browser = await self._playwright.chromium.connect_over_cdp(f"http://127.0.0.1:{int(port)}")
+            self._playwright = await _engine.start()
+        self._engine = _engine
+        browser = await _engine.connect_over_cdp(self._playwright, f"http://127.0.0.1:{int(port)}")
         if not browser.contexts:
             try:
                 await browser.close()

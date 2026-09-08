@@ -1,5 +1,5 @@
 """
-Browser automation compatibility shim.
+Browser automation compatibility shim — now a thin read of `engines`.
 
 Three-tier browser engine cascade:
   Tier 1: Camoufox (Firefox, C++ fingerprint spoofing, 0% detection)
@@ -10,60 +10,111 @@ The active engine is selected via BROWSER_ENGINE env var:
   "camoufox"  → use Camoufox (falls back to Patchright if unavailable)
   "patchright" → use Patchright (default)
   "playwright" → use standard Playwright
+
+WHAT THIS FILE IS NOW
+---------------------
+The cascade itself moved to `web-agent/engines/` (see engines/__init__.py). This
+module stays because five call sites import names FROM IT — four inside
+anti_detection/browser_pool.py and `cloudflare_fetcher.py:51`
+(`from anti_detection.browser_compat import async_playwright, sync_playwright`) —
+and because it owns two contracts the engines layer deliberately does NOT:
+
+ 1. IMPORT-TIME AVAILABILITY. CAMOUFOX_AVAILABLE / PATCHRIGHT_AVAILABLE /
+    PLAYWRIGHT_AVAILABLE are decided by an ACTUAL import inside try/except
+    ImportError, and by nothing else. In particular a missing chrome.exe must
+    change the CHANNEL, never the ENGINE — `engines.resolve()` keeps those axes
+    apart and this file never consults a browser executable.
+ 2. IMPORT-TIME FAILURE. This module RAISES ImportError at import when no engine
+    is available, and when Camoufox is selected with no patchright/playwright
+    fallback for non-pool code. Callers rely on that; `engines` must never raise
+    at import (its `available()` is a probe), so the raise lives here.
+
+DELIBERATE FIX (recorded, not accidental): `BROWSER_ENGINE=playwright` now
+actually selects Playwright. The old chain honoured only the "camoufox"
+preference — `elif PATCHRIGHT_AVAILABLE:` came before any playwright check — so
+an explicit playwright preference was silently overridden by patchright,
+contradicting the docstring above. Selection now comes from
+`engines.resolve(need="ephemeral")`, which honours the documented preference, so
+the shim and the pool can never disagree about which engine is running.
 """
 import os
+import sys as _sys
+
+# `engines` lives at web-agent/engines. This file is imported as
+# anti_detection.browser_compat with web-agent on sys.path, but also from a temp
+# test copy, so put web-agent on the path defensively (same guard browser_pool
+# uses for `hosts`).
+_WEB_AGENT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _WEB_AGENT_DIR not in _sys.path:
+    _sys.path.insert(0, _WEB_AGENT_DIR)
+import engines as _engines  # noqa: E402
 
 PREFERRED_ENGINE = os.getenv("BROWSER_ENGINE", "patchright")
 
-# Check what's available
+# Check what's available — a REAL import per engine, exactly as before. The
+# engines layer's cheap find_spec probe decides the matrix; these three flags
+# decide whether the driver callables below can actually be bound.
 CAMOUFOX_AVAILABLE = False
 PATCHRIGHT_AVAILABLE = False
 PLAYWRIGHT_AVAILABLE = False
 
 try:
-    from camoufox.async_api import AsyncCamoufox
-    from camoufox.sync_api import Camoufox
+    AsyncCamoufox = _engines.get("camoufox").browser_class()
+    Camoufox = _engines.get("camoufox").sync_browser_class()
     CAMOUFOX_AVAILABLE = True
 except ImportError:
     pass
 
 try:
-    from patchright.async_api import async_playwright as _pr_async
-    from patchright.sync_api import sync_playwright as _pr_sync
+    _pr_async = _engines.get("patchright").async_api()
+    _pr_sync = _engines.get("patchright").sync_api()
     PATCHRIGHT_AVAILABLE = True
 except ImportError:
     pass
 
 try:
-    from playwright.async_api import async_playwright as _pw_async
-    from playwright.sync_api import sync_playwright as _pw_sync
+    _pw_async = _engines.get("playwright").async_api()
+    _pw_sync = _engines.get("playwright").sync_api()
     PLAYWRIGHT_AVAILABLE = True
 except ImportError:
     pass
 
-# Select the engine based on preference + availability
-if PREFERRED_ENGINE == "camoufox" and CAMOUFOX_AVAILABLE:
-    BROWSER_ENGINE = "camoufox"
+# Select the engine based on preference + availability — one resolution, shared
+# with BrowserPool. `need="ephemeral"` is the widest need (every engine can
+# launch()); the persistent + CDP paths resolve their own, narrower need.
+try:
+    BROWSER_ENGINE = _engines.resolve(need="ephemeral").engine.name
+except _engines.NoEngineAvailable:
+    BROWSER_ENGINE = None
+
+# The Playwright-shaped driver for NON-POOL code (cloudflare_fetcher, the CDP
+# dialog reader, patch tooling). Camoufox has no such factory, so a camoufox
+# selection still needs a chromium package underneath — that is the second
+# ImportError this module has always raised.
+_chromium_name = None
+_chromium_api = None
+if BROWSER_ENGINE == "playwright" and PLAYWRIGHT_AVAILABLE:
+    _chromium_name, _chromium_api = "playwright", (_pw_async, _pw_sync)
+elif PATCHRIGHT_AVAILABLE:
+    _chromium_name, _chromium_api = "patchright", (_pr_async, _pr_sync)
+elif PLAYWRIGHT_AVAILABLE:
+    _chromium_name, _chromium_api = "playwright", (_pw_async, _pw_sync)
+
+if BROWSER_ENGINE == "camoufox" and not CAMOUFOX_AVAILABLE:
+    # find_spec found camoufox but importing it failed — believe the import.
+    BROWSER_ENGINE = _chromium_name
+
+if BROWSER_ENGINE == "camoufox":
     # For camoufox, async_playwright/sync_playwright still needed for non-browser-pool code
-    if PATCHRIGHT_AVAILABLE:
-        async_playwright = _pr_async
-        sync_playwright = _pr_sync
-    elif PLAYWRIGHT_AVAILABLE:
-        async_playwright = _pw_async
-        sync_playwright = _pw_sync
-    else:
+    if _chromium_api is None:
         raise ImportError(
             "Camoufox selected but no fallback playwright/patchright available "
             "for non-pool browser code"
         )
-elif PATCHRIGHT_AVAILABLE:
-    BROWSER_ENGINE = "patchright"
-    async_playwright = _pr_async
-    sync_playwright = _pr_sync
-elif PLAYWRIGHT_AVAILABLE:
-    BROWSER_ENGINE = "playwright"
-    async_playwright = _pw_async
-    sync_playwright = _pw_sync
+    async_playwright, sync_playwright = _chromium_api
+elif _chromium_api is not None:
+    BROWSER_ENGINE = _chromium_name
+    async_playwright, sync_playwright = _chromium_api
 else:
     BROWSER_ENGINE = None
     raise ImportError(

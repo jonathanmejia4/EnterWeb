@@ -37,6 +37,14 @@ web-agent/
                                   ~/Library/Application Support, Retina DPR, the `ps -ax` fallback
     windows.py                   every nt branch measured 2026-09-08 (see section 3a)
     linux.py                     MacHost with the four macOS-only behaviours turned back off
+  engines/                       THE ENGINE x CHANNEL MATRIX — which package drives which
+                                  browser binary, in what order, for which need
+    __init__.py                  resolve(need=...) -> Resolution; matrix() -> every row
+    base.py                      the Engine interface + ChromiumEngine (the shared body)
+    channels.py                  chrome | chromium | msedge | bundled, and the order rule
+    camoufox.py                  Tier 1, Firefox — ephemeral launches ONLY
+    patchright.py                Tier 2, Chromium — the default on every box
+    playwright.py                Tier 3, Chromium — last resort
   mcp_server/
     launch.py                    Entry point
     stealth_browser.py           The MCP server — defines all tools, the download CDP
@@ -78,7 +86,7 @@ docs/                            Reference docs (this file, field notes, spec do
 ---
 
 ## 3. Engine & launch (`web-agent/anti_detection/browser_pool.py`)
-- `BROWSER_ENGINE=patchright` · `BROWSER_CHANNEL=chrome` (real Apple-signed Chrome — TCC-trusted for camera/mic, less detectable than bundled Chromium) · `BROWSER_VISIBLE=1` (headed; `HEADLESS = getenv("BROWSER_VISIBLE") != "1"`).
+- `BROWSER_ENGINE=patchright` · `BROWSER_CHANNEL=chrome` (real Apple-signed Chrome — TCC-trusted for camera/mic, less detectable than bundled Chromium) · `BROWSER_VISIBLE=1` (headed; `HEADLESS = getenv("BROWSER_VISIBLE") != "1"`). Both are resolved by `engines/` — see §3b.
 - `launch_persistent_context` → logins/cookies/tabs persist + restore after crashes.
 - Stealth flags: `--disable-blink-features=AutomationControlled`, `--accept-lang=en-US,en`, `--font-render-hinting=none`, `--window-size`, sandbox **enabled** locally. Container-only: `--no-sandbox`, `--disable-gpu` (gated by `IS_DOCKER`/`RAILWAY_ENVIRONMENT`).
 
@@ -151,6 +159,55 @@ to a binary the running OS lacks (pbcopy, vm_stat, `/usr/bin/memory_pressure`, o
 explicit `SKIP` line and is not counted as a pass. `_move_check.py` closes the rest of the gap: it
 extracts each moved body from `git show ee5f068:<path>` and from `hosts/`, and asserts the two syntax
 trees are identical, so the macOS paths that cannot RUN here are still proven unchanged.
+
+---
+
+## 3b. The engine layer (`web-agent/engines/`)
+
+Two independent axes decide what actually starts, and they are now a table instead of a chain of
+ifs inlined in `BrowserPool.start()` (and re-inlined, Chromium-only, in
+`_ensure_persistent_chrome_context()` and `attach_over_cdp()`):
+
+| axis | values | env var |
+|---|---|---|
+| **engine** — the automation package | `camoufox` (Firefox, tier 1) · `patchright` (Chromium, tier 2, default) · `playwright` (Chromium, tier 3) | `BROWSER_ENGINE` |
+| **channel** — the browser binary | `chrome` · `chromium` · `msedge` · `bundled` (`BROWSER_CHANNEL=""`) | `BROWSER_CHANNEL` |
+
+```python
+res = engines.resolve(need="ephemeral")   # 'persistent' | 'cdp' — REQUIRED, no default
+res.engine.name, res.channel              # 'patchright', 'chrome'
+res.fallbacks                             # [('patchright', 'bundled')]
+res.reasons                               # every line logged once at start
+engines.matrix()                          # every (engine, channel) row, for `doctor`
+```
+
+**`need` is the safety property, not a convenience.** Camoufox is Firefox: it has no
+`launch_persistent_context()` and no CDP endpoint. The persistent and attach paths were always
+Chromium-only — they called `.chromium.<verb>` directly and never consulted `BROWSER_ENGINE` — so
+`resolve(need='persistent'|'cdp')` filters the matrix on
+`capabilities()['supports_persistent_context']` / `['supports_cdp_attach']`, which reproduces that
+exactly. A shared, need-less resolution would hand a Firefox driver to a Chromium-only call on any
+box with camoufox installed.
+
+**Engine vs. channel never cross.** Availability is decided by an import probe alone; a missing
+`chrome.exe` changes the **channel**, never the **engine**. `channels.order()` *demotes* a channel
+whose binary the host cannot find behind `bundled` rather than dropping it (Playwright has its own
+channel registry and may find what our table missed). "Where is the binary" is
+`hosts.Host.browser_executable(channel)` — the single per-OS search table, shared with the doctor.
+
+**Two blocks are byte-preserved on purpose.** `_REAL_CHROME_LOCAL` (browser_pool.py) still reads
+`BROWSER_CHANNEL` directly, because it decides whether the pool presents real Chrome's own
+fingerprint or a BrowserForge spoof — feeding it the engine layer's *runtime* chrome→bundled
+fallback would silently change the fingerprint, a regression only `audit_detectability` would catch.
+The `--disable-blink-features=AutomationControlled` comment block in `_build_launch_config` is
+load-bearing documentation and is unchanged. `engines_test.py` asserts both.
+
+**`browser_compat.py` is now a thin shim** over this layer. It keeps `BROWSER_ENGINE`,
+`CAMOUFOX_AVAILABLE`, `PATCHRIGHT_AVAILABLE`, `PLAYWRIGHT_AVAILABLE`, `async_playwright` and
+`sync_playwright`, and still raises its two ImportErrors **at import time** (the engines package
+never raises at import — `available()` is a probe). One deliberate fix: `BROWSER_ENGINE=playwright`
+now actually selects Playwright; the old chain honoured only the `camoufox` preference, so an
+explicit playwright preference was silently overridden by patchright.
 
 ---
 
@@ -249,7 +306,8 @@ stealth browser. Code in `web-agent/mcp_server/stealth_browser.py` (`_setup_cdp_
 ## 10. Config — env vars
 This package's MCP registration lives in `.mcp.json.example` (copy to `.mcp.json` and fill in for
 local use):
-`SNAPSHOT_V2=1` · `BROWSER_ENGINE=patchright` · `BROWSER_CHANNEL=chrome` · `BROWSER_VISIBLE=1` ·
+`SNAPSHOT_V2=1` · `BROWSER_ENGINE=patchright` · `BROWSER_CHANNEL=chrome` (both read by `engines/`,
+see §3b; `BROWSER_CHANNEL=""` forces the bundled browser) · `BROWSER_VISIBLE=1` ·
 `STEALTH_PROFILE_DIR` · `ARSENAL_LOCAL=1` · `ARSENAL_DB` · `ARSENAL_MD`.
 
 (`ENTERJOBS_API_URL` / `ENTERJOBS_API_KEY` — the served-arsenal-and-skills backend used by the

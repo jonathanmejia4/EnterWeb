@@ -15,6 +15,7 @@ citing research sources in gatekept library databases.**
     arsenal.db                   ← on-device learned tactics (created on first write)
   web-agent/
     hosts/                                     ← the host layer: every OS difference, resolved once
+    engines/                                   ← the engine x channel matrix (which browser, in what order)
     mcp_server/  anti_detection/  applicator/   ← the copied engine
     requirements.txt
 ```
@@ -26,6 +27,20 @@ cross-process file lock, the launcher's exec-or-stay-alive, the process table, m
 the clipboard, the OS file-open dialog, the app-data dir, device pixel ratio, and the Chrome
 executable search table. Engine code calls the host; it never branches on the OS itself.
 `ENTERWEB_HOST=macos|windows|linux` forces a host so the tests can exercise the other two.
+
+### engines/ — one table, three automation packages
+`engines.resolve(need=...)` answers "what launches the browser here, and what do we fall back to?"
+once, as data. Two axes: the **engine** (the package — `camoufox` / `patchright` / `playwright`, set
+by `BROWSER_ENGINE`) and the **channel** (the binary — `chrome` / `chromium` / `msedge` / `bundled`,
+set by `BROWSER_CHANNEL`, where `""` means bundled). `need` is required and is the safety property:
+`persistent` and `cdp` filter to engines that actually have `launch_persistent_context()` /
+`connect_over_cdp()`, which keeps Firefox-based Camoufox out of the two Chromium-only paths.
+`engines.matrix()` prints every (engine, channel) row with `viable`, a reason slug, the resolved
+executable and the install hint. Enumerate it, never remember it:
+
+```bash
+python -c "import sys; sys.path.insert(0,'web-agent'); import engines; [print(r) for r in engines.matrix()]"
+```
 
 ## One-time setup
 The deps are already present in this machine's `python3.11` (shared with the job stack), so it works as-is.
