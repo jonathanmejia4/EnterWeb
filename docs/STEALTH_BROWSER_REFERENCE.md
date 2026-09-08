@@ -269,7 +269,7 @@ with a remedy** — never hang, never half-attach.
 | `headless_shell` | the package's own browser is unpacked | never — yellow, with `python -m patchright install chromium` |
 | `psutil` | the reaper / lock / pressure probes have psutil | never — yellow |
 | `node_for_injection_scan` | node on PATH + `injection_scan.cjs` present | never — yellow |
-| `state_dir` | the PINNED state dir exists and is writable | unpinned (`state_dir_unpinned`), missing, or read-only |
+| `state_dir` | the PINNED state dir exists and is writable | nothing pinned (`state_dir_unpinned`), a path that exists but is not a directory (`state_dir_not_a_directory`), a dir that is not writable (`state_dir_not_writable`), or one whose nearest existing ancestor is not writable (`state_dir_uncreatable`). An explicit pin that simply does not exist YET is **yellow** (`state_dir_missing_creatable`) — see below |
 | `host_lock_selftest` | the host still reads a profile lock free -> stale | the classifier disagrees |
 | `profile_pool` | how many named profiles exist | never — informative |
 
@@ -281,10 +281,25 @@ from red to green on the SECOND run. The diagnostic would change the thing it di
 `profile_pool` joins the path itself and `state_dir` asks `os.path.isdir` / `os.access` and never
 writes a probe file.
 
+**The same rule is why a missing state dir is only yellow.** `state_dir` is a REFUSAL instrument, so
+every red there takes away every browser tool — and an explicit `ENTERJOBS_DATA_DIR` pointing at a
+directory that does not exist YET is a configuration that has always launched: `launch.py` mkdirs its
+pins, `browser_pool._resolve_profile_dir()` and `app_paths.cache_dir()` create on demand, and both
+browser suites point the variable at a `wa_cacheN` they never create. So that case reports
+`state_dir_missing_creatable` (yellow, no refusal) whenever the nearest existing ancestor is writable,
+and the instrument still creates nothing: saying "the first launch creates it" IS the report. Red is
+kept for what no launch can fix by itself — nothing pinned, an unwritable ancestor, a file where the
+directory belongs, an unwritable directory.
+
 **There is no env var that fakes a failure.** Each instrument takes its sensing as an injectable
 keyword argument with a real default (`engine_matrix(matrix=...)`, `state_dir(pinned=..., isdir=...)`,
 `browser_executable(host=..., bundled_present=...)`), which is how `doctor_test.py` forces a red. A
-`FORCE_RED` knob would be a hole in the refusal gate on the owner's own box.
+`FORCE_RED` knob would be a hole in the refusal gate on the owner's own box. `run_all()` forwards
+those kwargs through `preflight.INSTRUMENT_PARAMS`, `{run_all key: the instrument's own parameter}`,
+whose keys are unique across the whole table (`browser_host` and `lock_host` for the two instruments
+that each take a `host`; `fastmcp_version` and `mcp_version` for the two that take a `version`), so a
+targeted injection drives exactly one instrument — and an unknown key raises `TypeError` instead of
+being silently dropped.
 
 **The refusal path**, end to end:
 
@@ -326,7 +341,10 @@ It applies `_pins.apply_pins(create=False)` first, so it diagnoses the same pinn
 would use — but never creates them. Run bare (no `ENTERJOBS_DATA_DIR`, no `.session_cache/` yet) it
 reports `state_dir` red with reason `state_dir_unpinned` and exits 1, which is the truth: an unpinned
 run would fall through to the machine-wide app-data dir and share one cookie jar across every copy of
-the workspace. Starting through `launch.py` (which pins AND creates) is the fix.
+the workspace. Starting through `launch.py` (which pins AND creates) is the fix. With
+`ENTERJOBS_DATA_DIR` set to a directory that does not exist yet it exits **0** with a yellow
+`state_dir_missing_creatable` row, and the directory is still not there afterwards — the doctor
+reports that the launch will create it, and creates nothing itself.
 
 ---
 

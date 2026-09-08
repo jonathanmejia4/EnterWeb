@@ -306,6 +306,54 @@ ok("linux data dir honours $XDG_CONFIG_HOME",
 if _xdg_prev is None: os.environ.pop("XDG_CONFIG_HOME", None)
 else: os.environ["XDG_CONFIG_HOME"] = _xdg_prev
 
+# bundled_browsers_root — the SECOND per-OS browser table, and the last one:
+# browser_executable finds a browser someone INSTALLED, this finds the one
+# patchright/playwright unpacked for themselves. The doctor's `headless_shell`
+# instrument is its only reader, so the per-OS truth is asserted here, where the
+# table lives, and through the ENTERWEB_HOST override so all three branches run
+# on one box. PLAYWRIGHT_BROWSERS_PATH wins everywhere (both packages honour it).
+_HOME = os.path.expanduser("~").replace("\\", "/")
+_pbp_prev = os.environ.pop("PLAYWRIGHT_BROWSERS_PATH", None)
+_host_prev2 = os.environ.get("ENTERWEB_HOST")
+_lcl_prev = os.environ.get("LOCALAPPDATA")
+_xdgc_prev = os.environ.pop("XDG_CACHE_HOME", None)
+def _bundled_root(host_name):
+    os.environ["ENTERWEB_HOST"] = host_name
+    return str(hosts.resolve().bundled_browsers_root()).replace("\\", "/")
+ok("macos bundled browsers root is ~/Library/Caches/ms-playwright",
+   _bundled_root("macos") == _HOME + "/Library/Caches/ms-playwright", _bundled_root("macos"))
+os.environ["LOCALAPPDATA"] = os.path.join(tempfile.mkdtemp(), "Local")
+ok("windows bundled browsers root is %LOCALAPPDATA%/ms-playwright",
+   _bundled_root("windows") == os.environ["LOCALAPPDATA"].replace("\\", "/") + "/ms-playwright",
+   _bundled_root("windows"))
+os.environ.pop("LOCALAPPDATA", None)
+ok("windows falls back to ~/AppData/Local/ms-playwright with no %LOCALAPPDATA%",
+   _bundled_root("windows") == _HOME + "/AppData/Local/ms-playwright", _bundled_root("windows"))
+if _lcl_prev is None: os.environ.pop("LOCALAPPDATA", None)
+else: os.environ["LOCALAPPDATA"] = _lcl_prev
+ok("linux bundled browsers root falls back to ~/.cache/ms-playwright",
+   _bundled_root("linux") == _HOME + "/.cache/ms-playwright", _bundled_root("linux"))
+os.environ["XDG_CACHE_HOME"] = os.path.join(tempfile.mkdtemp(), "xdgcache")
+ok("linux honours $XDG_CACHE_HOME",
+   _bundled_root("linux") == os.environ["XDG_CACHE_HOME"].replace("\\", "/") + "/ms-playwright",
+   _bundled_root("linux"))
+os.environ["PLAYWRIGHT_BROWSERS_PATH"] = os.path.join(tempfile.mkdtemp(), "pw_browsers")
+_pbp = os.environ["PLAYWRIGHT_BROWSERS_PATH"].replace("\\", "/")
+ok("PLAYWRIGHT_BROWSERS_PATH wins on every host (both packages honour it)",
+   all(_bundled_root(n) == _pbp for n in ("macos", "windows", "linux")),
+   [_bundled_root(n) for n in ("macos", "windows", "linux")])
+ok("describe() publishes the resolved root, which is what the doctor prints",
+   all(h.describe()["bundled_browsers_root"] == str(h.bundled_browsers_root()) for h in ALL),
+   [h.describe()["bundled_browsers_root"] for h in ALL])
+if _pbp_prev is None: os.environ.pop("PLAYWRIGHT_BROWSERS_PATH", None)
+else: os.environ["PLAYWRIGHT_BROWSERS_PATH"] = _pbp_prev
+if _xdgc_prev is None: os.environ.pop("XDG_CACHE_HOME", None)
+else: os.environ["XDG_CACHE_HOME"] = _xdgc_prev
+if _host_prev2 is None: os.environ.pop("ENTERWEB_HOST", None)
+else: os.environ["ENTERWEB_HOST"] = _host_prev2
+ok("the ENTERWEB_HOST override is cleared again — resolve() is native",
+   hosts.resolve().name == NATIVE, hosts.resolve().name)
+
 ok("macos DPR: Retina above 1440 logical px, 1.0 below",
    MAC.device_scale_factor(1512) == 2.0 and MAC.device_scale_factor(1440) == 2.0
    and MAC.device_scale_factor(1280) == 1.0)

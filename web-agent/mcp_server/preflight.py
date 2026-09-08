@@ -37,7 +37,9 @@ RULES THIS MODULE OBEYS (they are load-bearing, not style)
   which flips `app_paths.data_dir()` from the machine-wide app-data dir to the
   repo dir — the diagnostic would change its own verdict between run 1 and run 2.
   `profile_pool` therefore joins the path itself and `state_dir` asks
-  `os.path.isdir` / `os.access`, never a probe write.
+  `os.path.isdir` / `os.access`, never a probe write.  That is also why an
+  explicit state dir which does not exist yet is YELLOW and never a refusal: the
+  launch path creates it, this module only reports that it will.
 * NO ENV HOOK THAT FAKES A FAILURE.  A `FORCE_RED` variable would be a hole in
   the refusal gate shipped to the owner's box.  Tests force a red by injecting
   (`engine_matrix(matrix=lambda: [])`), exactly as cadmcp does.
@@ -339,7 +341,24 @@ def node_for_injection_scan(which=shutil.which, script=None):
                             f"({os.path.getsize(script)} bytes)")
 
 
-def state_dir(pinned=None, isdir=os.path.isdir, access=os.access):
+def _nearest_existing_ancestor(path, isdir):
+    """The closest ancestor of `path` that IS a directory now, or None.
+
+    Answers "would the launch path be able to create this tree?" without
+    creating anything: `mkdir(parents=True)` succeeds exactly when the deepest
+    directory that already exists is writable.
+    """
+    probe = os.path.abspath(path)
+    while True:
+        parent = os.path.dirname(probe)
+        if parent == probe:                 # reached the root
+            return parent if isdir(parent) else None
+        if isdir(parent):
+            return parent
+        probe = parent
+
+
+def state_dir(pinned=None, isdir=os.path.isdir, access=os.access, exists=os.path.exists):
     """The state directory the server will actually use — cookies, fingerprint
     snapshot, profiles, arsenal. REFUSAL, and the reason this instrument exists:
 
@@ -351,6 +370,26 @@ def state_dir(pinned=None, isdir=os.path.isdir, access=os.access):
     `state_dir_unpinned` reports.  This instrument NEVER creates the directory —
     doing so would fix its own verdict behind the operator's back.  It resolves
     the pin exactly as `app_paths.data_dir()` does, `~` expansion included.
+
+    WHAT IS RED AND WHAT IS ONLY YELLOW — the load-bearing distinction:
+
+      green   the resolved dir exists and is writable.
+      yellow  `state_dir_missing_creatable`: an EXPLICIT pin that does not exist
+              yet, whose nearest existing ancestor is writable.  This is NOT a
+              refusal.  The launch path has always created that tree on first
+              use (`launch.py` mkdirs its pins; `browser_pool._resolve_profile_dir`
+              and `app_paths.cache_dir` create on demand), so refusing it would
+              take away a configuration that launches today — mcp_client_test and
+              mcp_cookie_json_test both point ENTERJOBS_DATA_DIR at a `wa_cacheN`
+              they never create.  The instrument says "it will be created"; it
+              does not create it.
+      red     only the states no launch can fix by itself:
+              `state_dir_unpinned`        nothing pinned — data_dir() would fall
+                                          through to the machine-wide app-data dir;
+              `state_dir_uncreatable`     the nearest existing ancestor is not
+                                          writable, so the tree cannot be made;
+              `state_dir_not_a_directory` the pin exists and is a file;
+              `state_dir_not_writable`    the dir exists and cannot be written.
     """
     target = pinned if pinned is not None else os.environ.get("ENTERJOBS_DATA_DIR")
     if not target:
@@ -360,31 +399,56 @@ def state_dir(pinned=None, isdir=os.path.isdir, access=os.access):
     # would call a working `ENTERJOBS_DATA_DIR=~/state` box red and — state_dir
     # being a REFUSAL instrument — refuse every browser tool on it.
     target = os.path.expanduser(str(target))
-    if not isdir(target):
-        if os.path.abspath(target) == os.path.abspath(str(_pins.CACHE)):
-            fallthrough = _hosts.resolve().platform_data_dir("EnterJobs")
+    if isdir(target):
+        if not access(target, os.W_OK):
             return _result(
-                "state_dir", "red", reason="state_dir_unpinned",
-                observed=f"{target} does not exist, so app_paths.data_dir() falls through to the "
-                         f"machine-wide {fallthrough} — every copy of this workspace would share "
-                         f"one cookie jar",
-                remedy="start the server through web-agent/mcp_server/launch.py (it creates and "
-                       "pins this directory), or set ENTERJOBS_DATA_DIR yourself",
+                "state_dir", "red", reason="state_dir_not_writable",
+                observed=f"{target} exists but is not writable by this process",
+                remedy=f"grant write access to {target}, or point ENTERJOBS_DATA_DIR at a "
+                       f"writable directory",
             )
+        return _result("state_dir", "green", observed=f"{target} exists and is writable")
+
+    if exists(target):
         return _result(
-            "state_dir", "red", reason="state_dir_missing",
-            observed=f"ENTERJOBS_DATA_DIR={target} does not exist",
-            remedy=f"create {target}, or unset ENTERJOBS_DATA_DIR and start through "
-                   f"web-agent/mcp_server/launch.py",
+            "state_dir", "red", reason="state_dir_not_a_directory",
+            observed=f"{target} exists but is not a directory",
+            remedy=f"remove {target} or point ENTERJOBS_DATA_DIR at a directory",
         )
-    if not access(target, os.W_OK):
+
+    # It does not exist. Nothing pinned it -> the fall-through this instrument
+    # was written for; that one is red however creatable the path is.
+    if os.path.abspath(target) == os.path.abspath(str(_pins.CACHE)):
+        fallthrough = _hosts.resolve().platform_data_dir("EnterJobs")
         return _result(
-            "state_dir", "red", reason="state_dir_not_writable",
-            observed=f"{target} exists but is not writable by this process",
-            remedy=f"grant write access to {target}, or point ENTERJOBS_DATA_DIR at a "
-                   f"writable directory",
+            "state_dir", "red", reason="state_dir_unpinned",
+            observed=f"{target} does not exist, so app_paths.data_dir() falls through to the "
+                     f"machine-wide {fallthrough} — every copy of this workspace would share "
+                     f"one cookie jar",
+            remedy="start the server through web-agent/mcp_server/launch.py (it creates and "
+                   "pins this directory), or set ENTERJOBS_DATA_DIR yourself",
         )
-    return _result("state_dir", "green", observed=f"{target} exists and is writable")
+
+    # An explicit pin that is not there YET. The launch path creates it on the
+    # way, exactly as it always has — so this is a note, not a refusal, as long
+    # as the tree can actually be made.
+    ancestor = _nearest_existing_ancestor(target, isdir)
+    if ancestor is None or not access(ancestor, os.W_OK):
+        return _result(
+            "state_dir", "red", reason="state_dir_uncreatable",
+            observed=f"ENTERJOBS_DATA_DIR={target} does not exist and cannot be created: "
+                     + (f"its nearest existing ancestor {ancestor} is not writable"
+                        if ancestor is not None else "no ancestor of it exists"),
+            remedy=f"create {target} yourself, grant write access to its parent, or point "
+                   f"ENTERJOBS_DATA_DIR at a writable location",
+        )
+    return _result(
+        "state_dir", "yellow", reason="state_dir_missing_creatable",
+        observed=f"ENTERJOBS_DATA_DIR={target} does not exist yet; the first launch creates it "
+                 f"({ancestor} exists and is writable). This instrument does not create it.",
+        remedy=f"nothing to do — start the server and it is created; run `mkdir -p {target}` "
+               f"first if you want it there before the launch",
+    )
 
 
 def host_lock_selftest(host=None, workdir=None):
@@ -468,20 +532,32 @@ INSTRUMENT_NAMES = (
     "profile_pool",
 )
 
-#: each instrument's injectable sensing kwargs — run_all() forwards only these.
+#: each instrument's injectable sensing kwargs, as {run_all key: the instrument's
+#: own parameter name}. THE KEYS ARE UNIQUE ACROSS THE WHOLE TABLE — that is what
+#: makes `run_all(browser_host=...)` drive exactly one instrument. Two of them
+#: used to collide: `host` named a parameter of BOTH browser_executable and
+#: host_lock_selftest, and `version` one of BOTH fastmcp_line and mcp_line, so a
+#: targeted injection silently drove two instruments at once. The functions keep
+#: their natural parameter names (`host=`, `version=`) for a direct call; only the
+#: run_all-level key is prefixed. `doctor_test` asserts the uniqueness.
 INSTRUMENT_PARAMS = {
-    "python_version": ("version_info",),
-    "fastmcp_line": ("version",),
-    "mcp_line": ("version",),
-    "engine_matrix": ("matrix", "preferred"),
-    "browser_executable": ("host", "channel", "bundled_present"),
-    "headless_shell": ("browsers_root",),
-    "psutil": ("find_spec",),
-    "node_for_injection_scan": ("which", "script"),
-    "state_dir": ("pinned", "isdir", "access"),
-    "host_lock_selftest": ("host", "workdir"),
-    "profile_pool": ("data_dir",),
+    "python_version": {"version_info": "version_info"},
+    "fastmcp_line": {"fastmcp_version": "version"},
+    "mcp_line": {"mcp_version": "version"},
+    "engine_matrix": {"matrix": "matrix", "preferred": "preferred"},
+    "browser_executable": {"browser_host": "host", "channel": "channel",
+                           "bundled_present": "bundled_present"},
+    "headless_shell": {"browsers_root": "browsers_root"},
+    "psutil": {"find_spec": "find_spec"},
+    "node_for_injection_scan": {"which": "which", "script": "script"},
+    "state_dir": {"pinned": "pinned", "isdir": "isdir", "access": "access",
+                  "exists": "exists"},
+    "host_lock_selftest": {"lock_host": "host", "workdir": "workdir"},
+    "profile_pool": {"data_dir": "data_dir"},
 }
+
+#: every legal run_all() injection key, for the unknown-key guard below.
+INJECTION_KEYS = frozenset(k for params in INSTRUMENT_PARAMS.values() for k in params)
 
 STATES = ("green", "yellow", "red")
 
@@ -501,11 +577,21 @@ def run_all(fresh=False, **injections) -> list:
     forces a state without an env hook — and that INJECTED answer is deliberately
     NOT written to the shared cache: a fake red must never be served to the next
     non-fresh caller (i.e. to the real launch path) for the rest of the TTL.
+
+    The injection keys are INSTRUMENT_PARAMS' keys, unique across the table (see
+    it), and an unrecognised one raises TypeError rather than being dropped — a
+    misspelled injection that silently sensed for real would make a test claim to
+    have forced a state it never forced.
     """
+    unknown = sorted(set(injections) - INJECTION_KEYS)
+    if unknown:                             # a typo must not silently sense for real
+        raise TypeError(f"run_all() got unknown injection key(s) {unknown}; "
+                        f"the legal keys are {sorted(INJECTION_KEYS)}")
     now = time.monotonic()
     results = []
     for name in INSTRUMENT_NAMES:
-        kwargs = {k: injections[k] for k in INSTRUMENT_PARAMS[name] if k in injections}
+        kwargs = {param: injections[key]
+                  for key, param in INSTRUMENT_PARAMS[name].items() if key in injections}
         if not fresh and not kwargs:
             cached = _CACHE.get(name)
             if cached is not None and (now - cached[1]) < TTL_SECONDS:
