@@ -13,7 +13,7 @@ Resolution order (first match wins):
      using it (dev backward-compat: your cookies/login are not disturbed).
   3. Per-OS app-data dir (packaged install with no repo cache):
        macOS   ~/Library/Application Support/EnterJobs
-       Windows %APPDATA%\EnterJobs   (fallback ~/AppData/Roaming/EnterJobs)
+       Windows %APPDATA%/EnterJobs   (fallback ~/AppData/Roaming/EnterJobs)
        Linux   $XDG_CONFIG_HOME/EnterJobs  (fallback ~/.config/EnterJobs)
 """
 import os

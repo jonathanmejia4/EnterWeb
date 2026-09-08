@@ -1,8 +1,9 @@
 # EnterWeb — stealth-browser MCP server. Install into the SAME interpreter that .mcp.json invokes
 # (Python >= 3.11):   python3.11 -m pip install -r requirements.txt
 #                     python3.11 -m patchright install chrome    # Google Chrome stable (BROWSER_CHANNEL=chrome)
-fastmcp>=2.10          # MCP server framework (the server imports `from fastmcp import FastMCP`)
-mcp>=1.10              # MCP protocol types used by the ingress security middleware
+fastmcp>=2.10,<3       # MCP server framework (the server imports `from fastmcp import FastMCP`);
+                       # fastmcp 3/4 moved fastmcp.tools.tool + the middleware API (measured 2026-09-08)
+mcp>=1.10,<2           # MCP protocol types used by the ingress security middleware (fastmcp 2.x pins mcp<2)
 patchright>=1.58       # preferred stealth Chromium driver (default engine)
 playwright>=1.40       # fallback engine + shared types
 browserforge>=1.0      # fingerprint generation

@@ -29,6 +29,27 @@ the project afterwards so it loads `.mcp.json`.
 
 Already provisioned machine (deps present): `./install.sh --no-deps /path/to/project`.
 
+### Windows (Git Bash / PowerShell) — measured 2026-09-08
+
+`install.sh` needs `rsync` and symlinks, which Git Bash lacks; use the cross-platform wiring script
+instead, in a dedicated venv (the engine targets fastmcp 2.x — a machine-wide fastmcp 3/4 breaks it):
+
+```bash
+git clone git@github.com:<you>/EnterWeb.git && cd EnterWeb
+python -m venv .venv && .venv/Scripts/python -m pip install -r requirements.txt
+.venv/Scripts/python -m patchright install chrome      # Google Chrome stable; add `chromium` for the fallback engine
+python install.py --python "$(pwd)/.venv/Scripts/python.exe" --profiles work,school,fun /path/to/project
+PYTHON=.venv/Scripts/python ./run_tests.sh              # 7 suites, 94 checks
+```
+
+Every wired directory owns its own cookie pool (`web-agent/.session_cache/`) and the named profiles
+inside it (`profiles/work`, `profiles/school`, ...) — `attach_profile("work")` launches Chrome on that
+identity, `save_profile("fun")` snapshots the live one, `set_default_profile` picks the one that
+launches by default in that directory. Windows specifics handled by the engine: Chrome holds
+`Network/Cookies` locked (profile copies skip locked files; the durable `<name>.cookies.json` carries
+the login), the profile lock is `lockfile` + the process table (no `SingletonLock` symlink), and
+`launch.py` keeps itself alive as the server's parent (there is no real `exec` on Windows).
+
 Run the test suite (headless, throwaway profiles, ~1 min): `./run_tests.sh` (`./run_tests.sh quick` for
 the no-browser suites). Expected: 94 checks, all PASS.
 

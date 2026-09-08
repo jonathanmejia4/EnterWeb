@@ -72,4 +72,17 @@ if os.environ.get("STEALTH_LAUNCH_DEBUG"):
 
 # execv REPLACES this process, so the MCP stdio pipes pass straight through to
 # the real server — no wrapper sitting in the middle of the protocol.
+#
+# Windows has no real exec: os.execv spawns a NEW process (new pid) and terminates this
+# one, so the server ends up with a dead parent and a pid the MCP client never launched.
+# Measured 2026-09-08: the handshake still works, but restart_browser's orphan reaper
+# then sees a parent-dead server and the client reports "Connection closed". Keep this
+# launcher alive as the server's parent instead: inherited stdio handles carry the
+# protocol unchanged, and the exit code is forwarded.
+if os.name == "nt":
+    import subprocess
+    try:
+        raise SystemExit(subprocess.call([sys.executable, str(TARGET), *sys.argv[1:]]))
+    except KeyboardInterrupt:
+        raise SystemExit(130)
 os.execv(sys.executable, [sys.executable, str(TARGET), *sys.argv[1:]])

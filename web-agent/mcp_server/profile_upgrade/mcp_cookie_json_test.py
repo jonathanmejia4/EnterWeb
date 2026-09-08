@@ -30,7 +30,7 @@ async def main():
         d = data(await c.call_tool("cookie_export", {}))
         names = [x["name"] for x in d.get("cookies", [])]
         ok("saved cookie is in the live jar", "probe_saved" in names, names)
-        saved = json.load(open(cj)); ok("cookie_export refreshed t3.cookies.json (mode 600)", any(x["name"] == "probe_saved" for x in saved) and oct(os.stat(cj).st_mode & 0o777) == "0o600", f"{len(saved)} entries")
+        saved = json.load(open(cj)); ok("cookie_export refreshed t3.cookies.json (mode 600)", any(x["name"] == "probe_saved" for x in saved) and (os.name == "nt" or oct(os.stat(cj).st_mode & 0o777) == "0o600"), f"{len(saved)} entries")  # NTFS has no POSIX mode bits
         d = data(await c.call_tool("list_profiles", {}))
         ok("list_profiles reports cookie_json count", any(p["name"] == "t3" and p.get("cookie_json") == len(saved) for p in d["profiles"]), [(p["name"], p.get("cookie_json")) for p in d["profiles"]])
         # guard: a richer JSON must survive a snapshot from a poorer jar

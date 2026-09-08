@@ -159,6 +159,13 @@ def _profile_lock_state(profile_dir: str) -> str:
       'live'  — lock present and owning pid alive (another browser holds it)
     """
     lock = os.path.join(profile_dir, "SingletonLock")
+    if os.name == "nt":
+        # Windows Chrome has no SingletonLock symlink: it holds <user-data-dir>/lockfile open.
+        # The truth is the process table — a live Chrome main process on this dir is 'live',
+        # a leftover lockfile with no such process is 'stale' (measured 2026-09-08).
+        if find_chrome_pid_for_profile(profile_dir) is not None:
+            return "live"
+        return "stale" if os.path.exists(os.path.join(profile_dir, "lockfile")) else "free"
     if not os.path.islink(lock) and not os.path.exists(lock):
         return "free"
     try:
@@ -172,7 +179,7 @@ def _profile_lock_state(profile_dir: str) -> str:
 def _clear_stale_profile_lock(profile_dir: str) -> None:
     """Remove Chrome's Singleton* lock files left by a hard crash so the next
     launch_persistent_context() doesn't fail with 'profile in use'."""
-    for name in ("SingletonLock", "SingletonCookie", "SingletonSocket"):
+    for name in ("SingletonLock", "SingletonCookie", "SingletonSocket", "lockfile"):
         p = os.path.join(profile_dir, name)
         try:
             if os.path.islink(p) or os.path.exists(p):
@@ -268,6 +275,7 @@ def _wipe_stale_fallback_profiles() -> None:
 # additive: STEALTH_DEBUG_PORT=0 and STEALTH_BLOCK_CHROME_SIGNIN=0 restore the old launch
 # byte-for-byte, and with no profiles/default.json the old profile resolution runs unchanged.
 _PROFILE_COPY_EXCLUDES = ("SingletonLock", "SingletonSocket", "SingletonCookie", "DevToolsActivePort",
+                          "lockfile",   # Chrome's Windows-side user-data-dir lock
                           "Cache", "Code Cache", "GPUCache", "ShaderCache", "GrShaderCache",
                           "GraphiteDawnCache", "component_crx_cache", "extensions_crx_cache")
 
@@ -578,17 +586,39 @@ def profile_cookie_count(profile_dir: str) -> int:
     """Rows in <sub-profile>/Cookies (Default, or the managed sub-profile Chrome moved the account to).
     Read-only (immutable URI) so a live Chrome is never disturbed. 0 = none/absent, -1 = unreadable."""
     sub = detect_profile_directory(profile_dir) or "Default"
-    db = os.path.join(profile_dir, sub, "Cookies")
-    if not os.path.exists(db):
+    # modern Chrome keeps the jar at <sub>/Network/Cookies (the legacy <sub>/Cookies may be a
+    # stub or absent — on Windows it is absent, measured 2026-09-08)
+    candidates = [os.path.join(profile_dir, sub, "Network", "Cookies"), os.path.join(profile_dir, sub, "Cookies")]
+    dbs = [p for p in candidates if os.path.exists(p)]
+    if not dbs:
         return 0
-    try:
-        con = sqlite3.connect(f"file:{db}?immutable=1", uri=True)
+
+    def _count(path: str) -> int:
+        con = sqlite3.connect(f"file:{path}?immutable=1", uri=True)
         try:
             return int(con.execute("select count(*) from cookies").fetchone()[0])
         finally:
             con.close()
-    except Exception:
-        return -1
+
+    best = -1
+    for db in dbs:
+        try:
+            best = max(best, _count(db))
+            continue
+        except Exception:
+            pass
+        # a live Chrome on Windows holds the jar with an exclusive share mode, so even an
+        # immutable open fails: read a temp copy instead (the copy may itself be refused —
+        # then the answer is honestly -1)
+        try:
+            import shutil as _shutil, tempfile as _tempfile
+            with _tempfile.TemporaryDirectory() as td:
+                tmp = os.path.join(td, "Cookies")
+                _shutil.copy2(db, tmp)
+                best = max(best, _count(tmp))
+        except Exception:
+            pass
+    return best
 
 
 def list_named_profiles() -> list:
@@ -648,7 +678,24 @@ def copy_profile_dir(src: str, dst: str) -> None:
         return
     if os.path.exists(dst):
         _shutil.rmtree(dst, ignore_errors=True)
-    _shutil.copytree(src, dst, ignore=_shutil.ignore_patterns(*_PROFILE_COPY_EXCLUDES), symlinks=True)
+    skipped = []
+
+    def _copy_tolerant(s, d, *, follow_symlinks=True):
+        """copy2 that survives files a LIVE Chrome holds open with an exclusive share mode
+        (Windows: Network/Cookies, Cookies-journal, LOCK files -> [WinError 32]). The durable
+        <name>.cookies.json written alongside carries the login, so a skipped jar is not a
+        lost login; the skips are logged."""
+        try:
+            return _shutil.copy2(s, d, follow_symlinks=follow_symlinks)
+        except (PermissionError, OSError) as e:
+            skipped.append((s, str(e)))
+            return d
+
+    _shutil.copytree(src, dst, ignore=_shutil.ignore_patterns(*_PROFILE_COPY_EXCLUDES), symlinks=True,
+                     copy_function=_copy_tolerant)
+    if skipped:
+        logger.warning("BrowserPool: copy_profile_dir skipped %d locked file(s) (live Chrome): %s",
+                       len(skipped), [os.path.relpath(s, src) for s, _ in skipped][:8])
 
 
 def _iter_chrome_processes():

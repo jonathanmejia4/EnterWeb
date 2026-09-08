@@ -990,8 +990,11 @@ def _system_health() -> dict:
     cpu = _check_cpu_pressure()
     orph = _check_orphan_mcps()
 
-    severity = {"none": 0, "moderate": 1, "high": 2, "critical": 3}
-    worst = max(severity[mem["level"]], severity[cpu["level"]])
+    # the memory probe speaks 'none' | 'warn' | 'critical' (both the macOS pressure path and
+    # the psutil fallback); 'warn' had no row here and raised KeyError inside restart_browser
+    # the first time a box ran at 80-90% RAM (measured on Windows 2026-09-08)
+    severity = {"none": 0, "moderate": 1, "warn": 1, "warning": 1, "high": 2, "critical": 3}
+    worst = max(severity.get(mem["level"], 1), severity.get(cpu["level"], 1))
     level_list = ["none", "moderate", "high", "critical"]
     overall = level_list[worst]
     # Orphans bump severity to at least "moderate" if present

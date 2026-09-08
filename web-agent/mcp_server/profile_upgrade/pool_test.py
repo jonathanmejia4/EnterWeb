@@ -21,7 +21,7 @@ async def main():
     fake_cookies_db(os.path.join(root, "t1_old"), 5); fake_cookies_db(os.path.join(root, "t1_new"), 40)
     ok("resolve picks most cookies among t1_*", bp.resolve_named_profile("t1").endswith("t1_new"))
     fake_cookies_db(os.path.join(root, "t1"), 1)
-    ok("resolve prefers exact profiles/<name>", bp.resolve_named_profile("t1").endswith("/t1"))
+    ok("resolve prefers exact profiles/<name>", os.path.basename(bp.resolve_named_profile("t1")) == "t1")
     ok("resolve unknown -> None", bp.resolve_named_profile("nope") is None)
     bp.set_default_profile_name("t1"); ok("default.json round-trip", bp.read_default_profile_name() == "t1"); bp.set_default_profile_name(None)
     # --- rescue instead of delete ---
@@ -71,7 +71,7 @@ async def main():
     BrowserPool._instance = None
     pool = await BrowserPool.get(); ctx = await pool.create_persistent_context()
     prof2 = pool._persistent_profile_dir
-    ok("default.json routes launch to profiles/work_t", prof2.endswith("/work_t"), prof2)
+    ok("default.json routes launch to profiles/work_t", os.path.basename(prof2) == "work_t", prof2)
     ok("STEALTH_DEBUG_PORT=0 -> no port", pool._debug_port is None and not any(a.startswith("--remote-debugging-port") for a in bp.chrome_argv_for_pid(bp.find_chrome_pid_for_profile(prof2) or -1)))
     prefs2 = json.load(open(os.path.join(prof2, "Default", "Preferences")))
     ok("STEALTH_BLOCK_CHROME_SIGNIN=0 -> signin pref untouched", "signin" not in prefs2 or prefs2["signin"].get("allowed") is not False)
