@@ -773,6 +773,47 @@ def _device_scale_factor() -> float:
 _LAUNCH_VP = _random_viewport()
 
 
+def _persistent_attempts(plan_channels) -> list:
+    """The channels the persistent launch actually TRIES, in order.
+
+    Normally this is the resolved plan itself (['chrome', 'bundled'] by default:
+    the real binary, then the bundled one).  The one place it is not is a plan of
+    exactly ['bundled'], and that is an augment-only restoration: ee5f068 ran
+
+        try:    context = await _do_launch(_channel)
+        except: context = await _do_launch(None)
+
+    so when the preferred channel was ALREADY the bundled browser (the env var
+    set to the empty string, which normalizes to 'bundled'), a transient failure
+    — a profile lock held for a moment, a slow first unpack of the bundled
+    binary — still got a SECOND attempt.  Collapsing the plan to one entry would
+    silently drop that retry, so the single-entry plan is doubled.  A two-entry
+    plan already carries two attempts and is left alone.
+    """
+    plan = list(plan_channels)
+    return plan * 2 if len(plan) == 1 else plan
+
+
+async def _launch_persistent_over_plan(engine, playwright, profile_dir, plan_channels, merged):
+    """Walk _persistent_attempts(), returning the first context that comes up.
+
+    Every failure but the last is logged and retried; the LAST one propagates,
+    exactly as the old two-step try/except let its second failure propagate.
+    """
+    attempts = _persistent_attempts(plan_channels)
+    for _i, _ch in enumerate(attempts):
+        try:
+            context = await engine.launch_persistent(playwright, profile_dir, _ch, **merged)
+            logger.info("BrowserPool: launched PERSISTENT Chrome profile at %s (channel=%s)",
+                        profile_dir, _ch)
+            return context
+        except Exception as e:
+            if _i + 1 >= len(attempts):
+                raise
+            logger.warning("BrowserPool: persistent launch (channel=%s) failed (%s); "
+                           "retrying %s", _ch, e, attempts[_i + 1])
+
+
 # Stealth init script (Playwright add_init_script). IMPORTANT: empirically this DOES reach
 # the MAIN world on this Patchright build (verified 2026-06-21 — the old `get: () => undefined`
 # here was the real source of main-world navigator.webdriver===undefined, NOT the launch flag;
@@ -1435,20 +1476,10 @@ class BrowserPool:
         # The resolved channel order for this engine — ['chrome', 'bundled'] by
         # default: try the real binary, fall back to the bundled one, and let the
         # LAST failure propagate (exactly what the old two-step try/except did).
-        _plan_channels = resolution.plan[0][1]
-        context = None
-        for _i, _ch in enumerate(_plan_channels):
-            try:
-                context = await _engine.launch_persistent(
-                    self._playwright, profile_dir, _ch, **merged)
-                logger.info("BrowserPool: launched PERSISTENT Chrome profile at %s (channel=%s)",
-                            profile_dir, _ch)
-                break
-            except Exception as e:
-                if _i + 1 >= len(_plan_channels):
-                    raise
-                logger.warning("BrowserPool: persistent launch (channel=%s) failed (%s); "
-                               "retrying %s", _ch, e, _plan_channels[_i + 1])
+        # A one-entry ['bundled'] plan is retried once, for the same reason: see
+        # _persistent_attempts().
+        context = await _launch_persistent_over_plan(
+            _engine, self._playwright, profile_dir, resolution.plan[0][1], merged)
         await context.add_init_script(STEALTH_INIT_SCRIPT)
 
         # Null our cached ref when the context closes (direct close via the MCP

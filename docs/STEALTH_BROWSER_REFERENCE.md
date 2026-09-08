@@ -196,9 +196,17 @@ fell through `patchright → playwright` underneath. So `BROWSER_ENGINE` unset, 
 `"Camoufox"` or `"nonsense"` all land on Chromium — on a box with camoufox installed, a fall-through
 that included it would start *Firefox* where the old code started Chromium.
 
-*One declared deviation:* `BROWSER_ENGINE=playwright` now actually selects Playwright. The old chain
-checked `elif PATCHRIGHT_AVAILABLE:` first, so an explicit playwright preference was silently
-overridden wherever patchright was installed, contradicting `browser_compat`'s own docstring.
+**One behavior change vs main — ruled and accepted (R-A).** `BROWSER_ENGINE=playwright` now actually
+selects Playwright. Main's chain checked `elif PATCHRIGHT_AVAILABLE:` first, so an explicit
+playwright preference was silently overridden wherever patchright was installed — contradicting
+`browser_compat`'s own docstring, which has always documented the value as "use standard Playwright".
+Main's code and main's documentation disagreed; `engines/` follows the documentation. This changes
+the macOS path as well as the Windows one, on that ONE value: for unset, `""`, `patchright`,
+`camoufox` (installed or not), a bogus name, a wrong case and `" camoufox"`, `resolve()` returns what
+main returned. `engines_test.py` section f2 asserts that 8-value table against a transcription of
+main's own rule (ee5f068 `anti_detection/browser_compat.py:44-71`), so a second divergence cannot
+appear unnoticed. Nothing in the repo ships pointed at the changed row — `.mcp.json.example`,
+`install.py` and `install.sh` all set `patchright`.
 
 **Engine vs. channel never cross.** Availability is decided by an import probe alone; a missing
 `chrome.exe` changes the **channel**, never the **engine** — and it does not even reorder the
@@ -216,12 +224,20 @@ fallback would silently change the fingerprint, a regression only `audit_detecta
 The `--disable-blink-features=AutomationControlled` comment block in `_build_launch_config` is
 load-bearing documentation and is unchanged. `engines_test.py` asserts both.
 
+**The persistent path still makes two launch attempts (R-B, augment-only).** Main ran
+`try: _do_launch(_channel) / except: _do_launch(None)`, so with `BROWSER_CHANNEL=""` — the preferred
+channel already being the bundled browser — a transient failure got a SECOND bundled attempt. The
+resolved plan for that case is a single entry `['bundled']`, so `browser_pool._persistent_attempts()`
+doubles a one-entry plan; the default `['chrome', 'bundled']` plan already carries two attempts and
+is left alone. `engines_test.py` section n drives `_launch_persistent_over_plan()` with a launcher
+that fails once and then succeeds, and asserts the attempt count is 2.
+
 **`browser_compat.py` is now a thin shim** over this layer. It keeps `BROWSER_ENGINE`,
 `CAMOUFOX_AVAILABLE`, `PATCHRIGHT_AVAILABLE`, `PLAYWRIGHT_AVAILABLE`, `async_playwright` and
 `sync_playwright`, and still raises its two ImportErrors **at import time** (the engines package
-never raises at import — `available()` is a probe). One deliberate fix: `BROWSER_ENGINE=playwright`
-now actually selects Playwright; the old chain honoured only the `camoufox` preference, so an
-explicit playwright preference was silently overridden by patchright.
+never raises at import — `available()` is a probe). It carries the one ruled behavior change vs main
+described above: `BROWSER_ENGINE=playwright` now actually selects Playwright, where main's chain
+honoured only the `camoufox` preference and let patchright override an explicit playwright request.
 
 ---
 

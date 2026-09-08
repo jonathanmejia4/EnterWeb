@@ -14,10 +14,14 @@ The active engine is selected via BROWSER_ENGINE env var:
 WHAT THIS FILE IS NOW
 ---------------------
 The cascade itself moved to `web-agent/engines/` (see engines/__init__.py). This
-module stays because five call sites import names FROM IT — four inside
-anti_detection/browser_pool.py and `cloudflare_fetcher.py:51`
-(`from anti_detection.browser_compat import async_playwright, sync_playwright`) —
-and because it owns two contracts the engines layer deliberately does NOT:
+module stays because other modules import names FROM IT. Enumerate them, never
+remember a count:
+
+    grep -rn "browser_compat import" web-agent --include=*.py
+
+(today: anti_detection/browser_pool.py, anti_detection/cloudflare_fetcher.py, and
+the two profile_upgrade patch tools, each taking async_playwright/sync_playwright.)
+It also owns two contracts the engines layer deliberately does NOT:
 
  1. IMPORT-TIME AVAILABILITY. CAMOUFOX_AVAILABLE / PATCHRIGHT_AVAILABLE /
     PLAYWRIGHT_AVAILABLE are decided by an ACTUAL import inside try/except
@@ -29,19 +33,23 @@ and because it owns two contracts the engines layer deliberately does NOT:
     fallback for non-pool code. Callers rely on that; `engines` must never raise
     at import (its `available()` is a probe), so the raise lives here.
 
-DECLARED DEVIATION — flagged for an explicit ruling, not slipped in:
-`BROWSER_ENGINE=playwright` now actually selects Playwright. The old chain
+BEHAVIOR CHANGE VS MAIN — ruled and accepted (ruling R-A), not slipped in:
+`BROWSER_ENGINE=playwright` now actually selects Playwright. Main's chain
 honoured only the "camoufox" preference — `elif PATCHRIGHT_AVAILABLE:` came
 before any playwright check — so an explicit playwright preference was silently
 overridden by patchright wherever patchright was installed, contradicting the
-docstring above. Selection now comes from `engines.resolve(need="ephemeral")`,
+docstring at the top of THIS file, which has always said "playwright" -> use
+standard Playwright. Selection now comes from `engines.resolve(need="ephemeral")`,
 which honours the documented preference, so the shim and the pool can never
-disagree about which engine is running. This changes the Mac path too (standing
-ruling 1); it is here because the spec-gate amendment requires BOTH that
-BROWSER_ENGINE=playwright "resolve as documented" AND that
-`browser_compat.BROWSER_ENGINE == engines.resolve(need="ephemeral").engine.name`,
-and those cannot both hold while the preference is ignored. The revert is one
-line in engines.resolve() — see "ONE DECLARED DEVIATION" in engines/__init__.py.
+disagree about which engine is running.
+
+This changes the Mac path as well as the Windows one, on that ONE env value
+only. Every other value of BROWSER_ENGINE — unset, "", "patchright", "camoufox"
+(installed or not), a bogus name, a wrong case, " camoufox" — still resolves to
+exactly what main resolved to; engines_test section f2 asserts that 8-value
+table against a transcription of main's own rule (ee5f068
+anti_detection/browser_compat.py:44-71). See "ONE BEHAVIOR CHANGE VS MAIN" in
+engines/__init__.py.
 
 NOT a deviation, and the thing this shim must NOT do: camoufox is reachable only
 by an EXACT `BROWSER_ENGINE=camoufox`, never through the availability

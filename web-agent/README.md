@@ -41,6 +41,16 @@ pre-`engines` chain did, and putting Firefox in the fall-through would change th
 any box with camoufox installed). `engines.matrix()` prints every (engine, channel) row with
 `viable`, a reason slug, the resolved executable and the install hint. Enumerate it, never remember it:
 
+**One behavior change vs main, in the env vars:** `BROWSER_ENGINE=playwright` now actually selects
+Playwright. Before `engines/`, the selection chain checked patchright first (`elif
+PATCHRIGHT_AVAILABLE:`) ahead of any playwright check, so an explicit `playwright` preference was
+silently overridden wherever patchright was installed — contradicting `browser_compat.py`'s own
+documented meaning of the value ("`playwright` → use standard Playwright"). This is a deliberate,
+ruled change on macOS as well as Windows, and it is confined to that one value: every other
+`BROWSER_ENGINE` — unset, `""`, `patchright`, `camoufox` (installed or not), a bogus name, a wrong
+case, `" camoufox"` — resolves exactly as it did before, asserted row by row in
+`mcp_server/profile_upgrade/engines_test.py` section f2 against a transcription of the old rule.
+
 ```bash
 python -c "import sys; sys.path.insert(0,'web-agent'); import engines; [print(r) for r in engines.matrix()]"
 ```

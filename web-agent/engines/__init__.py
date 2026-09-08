@@ -56,20 +56,25 @@ FIREFOX where the old chain started Chromium — a different browser family and 
 different persona, flowing straight into browser_compat.BROWSER_ENGINE and
 BrowserPool.start().  CHROMIUM_ORDER is what keeps that from happening.
 
-ONE DECLARED DEVIATION FROM THE OLD CHAIN (flagged, awaiting an explicit ruling)
---------------------------------------------------------------------------------
-BROWSER_ENGINE=playwright now actually selects Playwright.  The old chain's
-`elif PATCHRIGHT_AVAILABLE:` sat in front of any playwright check, so an explicit
+ONE BEHAVIOR CHANGE VS MAIN — RULED AND ACCEPTED (ruling R-A)
+-------------------------------------------------------------
+BROWSER_ENGINE=playwright now actually selects Playwright.  Main's chain put
+`elif PATCHRIGHT_AVAILABLE:` in front of any playwright check, so an explicit
 playwright preference was silently overridden by patchright wherever patchright
-was installed — contradicting browser_compat's own docstring ("playwright" ->
-use standard Playwright).  The spec-gate amendment requires BOTH that
-BROWSER_ENGINE=playwright "resolve as documented" AND that
-`browser_compat.BROWSER_ENGINE == resolve(need="ephemeral").engine.name`, and
-those cannot both hold while the preference is ignored — so it is honoured here.
-This is a Mac-path behaviour change under standing ruling 1: it is declared, not
-slipped in.  To revert to the letter of the old chain, make resolve() treat
-"playwright" the way it treats an unknown name (order = list(CHROMIUM_ORDER));
-nothing else in this package depends on which way that ruling goes.
+was installed — contradicting main's own browser_compat docstring ("playwright"
+-> use standard Playwright).  Main's code and main's documentation disagreed;
+this package follows the documentation.
+
+This is a BEHAVIOR CHANGE VS MAIN, on the Mac path as well as the Windows one,
+accepted deliberately by the owner rather than slipped in.  Its blast radius is
+exactly the one env value: for every OTHER preference — unset, "", "patchright",
+"camoufox" (installed or not), a bogus name, a wrong case, a leading space —
+resolve() returns what main returned, and engines_test section f2 asserts that
+8-value table against a transcription of main's own rule
+(ee5f068 anti_detection/browser_compat.py:44-71), so a second divergence cannot
+appear unnoticed.  No config in this repo sets BROWSER_ENGINE=playwright
+(.mcp.json.example, install.py and install.sh all set patchright), so nothing
+ships pointed at the changed row.
 
 Availability NEVER depends on a browser BINARY.  A missing chrome.exe changes the
 CHANNEL, never the ENGINE — and it does not even REORDER the channels: see
@@ -271,6 +276,14 @@ def resolve(need, preferred_engine=None, preferred_channel=None, host=None) -> R
 
     Raises NoEngineAvailable (an ImportError) when nothing installed can serve
     `need`; the message carries every engine's install hint.
+
+    BEHAVIOR CHANGE VS MAIN (ruling R-A), and the only one in this package:
+    preferred_engine="playwright" selects Playwright here, where main's
+    browser_compat chain (`elif PATCHRIGHT_AVAILABLE:` ahead of any playwright
+    check) silently returned patchright on any box with patchright installed.
+    Main's docstring documented the value as "use standard Playwright"; this
+    honours it.  Every other preference value resolves exactly as main did —
+    see "ONE BEHAVIOR CHANGE VS MAIN" in the module docstring.
     """
     if need not in NEEDS:
         raise ValueError(f"unknown need {need!r} (expected one of {', '.join(NEEDS)})")

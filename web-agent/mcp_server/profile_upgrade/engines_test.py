@@ -11,7 +11,7 @@ would silently change the stealth fingerprint if they drifted:
     camoufox / patchright / BROWSER_ENGINE / BROWSER_CHANNEL is either a call
     into `engines` or one of two documented, byte-preserved blocks.
 """
-import io, os, subprocess, sys
+import asyncio, importlib, io, os, subprocess, sys
 os.environ["ENTERJOBS_DATA_DIR"] = os.path.abspath("wa_cache10")
 sys.path.insert(0, os.path.abspath("wa_test"))
 
@@ -141,9 +141,13 @@ except ValueError:
 ok("resolve() rejects an unknown need (need has no default)", _bad_need)
 
 # ── f. env overrides resolve as documented ───────────────────────────────────
+# The playwright row is the ONE ruled behavior change vs main (R-A): main's chain
+# put `elif PATCHRIGHT_AVAILABLE:` ahead of any playwright check, so this
+# preference used to be overridden by patchright. Section f2 measures every other
+# value against main's own rule.
 _set_env(BROWSER_ENGINE="playwright", BROWSER_CHANNEL="")
 _r = engines.resolve(need="ephemeral")
-ok("BROWSER_ENGINE=playwright + BROWSER_CHANNEL='' -> playwright/bundled",
+ok("BROWSER_ENGINE=playwright + BROWSER_CHANNEL='' -> playwright/bundled (ruled change vs main)",
    _r.engine.name == "playwright" and _r.channel == CH.BUNDLED and _r.plan[0][1] == [CH.BUNDLED],
    _r.summary())
 _set_env(BROWSER_ENGINE="camoufox", BROWSER_CHANNEL=None)
@@ -163,6 +167,93 @@ _r = engines.resolve(need="ephemeral", preferred_engine="patchright",
 ok("a channel with no binary on this box is REPORTED as a reason and reorders nothing",
    _r.channel == "chrome" and _r.plan[0][1] == ["chrome", CH.BUNDLED]
    and any("found no 'chrome' binary" in x for x in _r.reasons), _r.reasons[-1])
+
+# ── f2. the 8-value BROWSER_ENGINE table vs MAIN's own rule (ruling R-A) ─────
+# main = ee5f068 anti_detection/browser_compat.py:44-71, transcribed below as a
+# pure function. Exactly ONE row may differ from it — BROWSER_ENGINE=playwright,
+# the ruled and accepted behavior change. Any second divergence fails here.
+def _main_rule(pref, cam, pat, pw):
+    """What main's chain set BROWSER_ENGINE to, for a preference + availability.
+
+    Verbatim transcription of ee5f068 browser_compat.py:44-71:
+
+        if PREFERRED_ENGINE == "camoufox" and CAMOUFOX_AVAILABLE:
+            BROWSER_ENGINE = "camoufox"
+            if PATCHRIGHT_AVAILABLE:   ... elif PLAYWRIGHT_AVAILABLE: ... else: raise
+        elif PATCHRIGHT_AVAILABLE:     BROWSER_ENGINE = "patchright"
+        elif PLAYWRIGHT_AVAILABLE:     BROWSER_ENGINE = "playwright"
+        else:                          raise ImportError(...)
+
+    `pref` is already main's `os.getenv("BROWSER_ENGINE", "patchright")`, raw.
+    """
+    if pref == "camoufox" and cam:
+        if pat or pw:
+            return "camoufox"
+        raise ImportError("Camoufox selected but no fallback playwright/patchright available")
+    elif pat:
+        return "patchright"
+    elif pw:
+        return "playwright"
+    raise ImportError("No browser engine available")
+
+# (label, env value; None = the variable is UNSET). Eight values: unset, empty,
+# both chromium names, the exact camoufox name, a wrong case, a leading space,
+# and a bogus name.
+_ENGINE_ROWS = [("unset", None), ("''", ""), ("patchright", "patchright"),
+                ("playwright", "playwright"), ("camoufox", "camoufox"),
+                ("Camoufox", "Camoufox"), ("' camoufox'", " camoufox"),
+                ("nonsense", "nonsense")]
+def _effective(v):
+    return "patchright" if v is None else v   # main's os.getenv default
+
+# f2a. Against the REAL shim on this box: reload browser_compat under each value
+# and read the BROWSER_ENGINE it computes — the same thing a critic measures.
+from anti_detection import browser_compat as _bc
+_HERE = (_bc.CAMOUFOX_AVAILABLE, _bc.PATCHRIGHT_AVAILABLE, _bc.PLAYWRIGHT_AVAILABLE)
+_divergent = []
+for _label, _val in _ENGINE_ROWS:
+    _set_env(BROWSER_ENGINE=_val, BROWSER_CHANNEL=None)
+    importlib.reload(_bc)
+    _new = _bc.BROWSER_ENGINE
+    try:
+        _old = _main_rule(_effective(_val), *_HERE)
+    except ImportError:
+        _old = "ImportError"
+    if _new != _old:
+        _divergent.append(_label)
+    ok(f"BROWSER_ENGINE={_label}: shim gives {_new!r}, main's rule gives {_old!r}"
+       + ("  <- the one ruled change (R-A)" if _label == "playwright" else ""),
+       (_new == _old) if _label != "playwright" else (_old == "patchright" and _new == "playwright"),
+       f"avail cam/pat/pw={_HERE}")
+ok("exactly one of the 8 values diverges from main, and it is 'playwright'",
+   _divergent == ["playwright"], _divergent)
+_restore_env()
+importlib.reload(_bc)
+ok("browser_compat is back to this box's real selection after the table",
+   _bc.BROWSER_ENGINE == engines.resolve(need="ephemeral").engine.name, _bc.BROWSER_ENGINE)
+
+# f2b. The same table under FORCED availability, so the camoufox-installed and
+# patchright-absent boxes are covered too (this box has neither). resolve() is
+# compared to main's rule directly; only the playwright rows where patchright is
+# also present may differ, because that is the only place main's `elif
+# PATCHRIGHT_AVAILABLE:` shadowed an explicit preference.
+_real_probe0 = engines.base.module_available
+_TRIPLES = [(c, p, w) for c in (True, False) for p in (True, False) for w in (True, False)
+            if p or w]           # main raised ImportError with no chromium at all
+try:
+    for _cam, _pat, _pw in _TRIPLES:
+        _avail = {"camoufox": _cam, "patchright": _pat, "playwright": _pw}
+        engines.base.module_available = lambda n, _a=_avail: _a.get(n, False)
+        _diff = []
+        for _label, _val in _ENGINE_ROWS:
+            _got = engines.resolve(need="ephemeral", preferred_engine=_effective(_val)).engine.name
+            if _got != _main_rule(_effective(_val), _cam, _pat, _pw):
+                _diff.append((_label, _got))
+        _expect_diff = [("playwright", "playwright")] if (_pat and _pw) else []
+        ok(f"forced cam={_cam} pat={_pat} pw={_pw}: 8-value table matches main "
+           f"except {_expect_diff}", _diff == _expect_diff, _diff)
+finally:
+    engines.base.module_available = _real_probe0
 
 # ── g. camoufox can NEVER reach the persistent or CDP path ───────────────────
 _real_probe = engines.base.module_available
@@ -336,6 +427,59 @@ ok("the camoufox tier keeps its 'C++ stealth active' marker in the success log",
    engines.get("camoufox").launch_note() == "C++ stealth active"
    and engines.get("patchright").launch_note() == "",
    engines.get("camoufox").launch_note())
+
+# ── n. the persistent path still makes TWO attempts on a ['bundled'] plan ────
+# Augment-only (R-B): ee5f068 ran `try: _do_launch(_channel) / except:
+# _do_launch(None)`, so a preference that was ALREADY the bundled browser got a
+# second attempt after a transient failure. The resolved plan for that case has a
+# single entry, so the loop must not collapse to one try.
+class _FakeEngine:
+    """A launcher that fails its first attempt and succeeds on the next."""
+    def __init__(self):
+        self.calls = []
+    async def launch_persistent(self, playwright, profile_dir, channel, **kw):
+        self.calls.append(channel)
+        if len(self.calls) == 1:
+            raise RuntimeError("transient launch failure")
+        return f"ctx:{channel}"
+
+class _AlwaysFail(_FakeEngine):
+    async def launch_persistent(self, playwright, profile_dir, channel, **kw):
+        self.calls.append(channel)
+        raise RuntimeError("boom")
+
+ok("_persistent_attempts doubles a one-entry plan, leaves a two-entry plan alone",
+   bp._persistent_attempts([CH.BUNDLED]) == [CH.BUNDLED, CH.BUNDLED]
+   and bp._persistent_attempts(["chrome", CH.BUNDLED]) == ["chrome", CH.BUNDLED],
+   bp._persistent_attempts([CH.BUNDLED]))
+
+_fe = _FakeEngine()
+_ctx = asyncio.run(bp._launch_persistent_over_plan(_fe, None, "/p", [CH.BUNDLED], {}))
+ok("a ['bundled'] plan that fails once STILL launches — attempt count is 2",
+   len(_fe.calls) == 2 and _fe.calls == [CH.BUNDLED, CH.BUNDLED] and _ctx == "ctx:bundled",
+   _fe.calls)
+
+_fe2 = _FakeEngine()
+_ctx2 = asyncio.run(
+    bp._launch_persistent_over_plan(_fe2, None, "/p", ["chrome", CH.BUNDLED], {}))
+ok("the default plan is unchanged: chrome -> bundled, two attempts",
+   _fe2.calls == ["chrome", CH.BUNDLED] and _ctx2 == f"ctx:{CH.BUNDLED}", _fe2.calls)
+
+_fe3 = _AlwaysFail()
+try:
+    asyncio.run(bp._launch_persistent_over_plan(_fe3, None, "/p", [CH.BUNDLED], {}))
+    _raised3 = False
+except RuntimeError:
+    _raised3 = True
+ok("the LAST failure still propagates (two attempts, then raise)",
+   _raised3 and _fe3.calls == [CH.BUNDLED, CH.BUNDLED], _fe3.calls)
+
+_SRC_TEXT = chr(10).join(_src)
+ok("_ensure_persistent_chrome_context runs that helper — one attempt loop, in one place",
+   "_launch_persistent_over_plan(" in _SRC_TEXT
+   and "_plan_channels = resolution.plan" not in _SRC_TEXT
+   and _SRC_TEXT.count("await engine.launch_persistent(") == 1,
+   _SRC_TEXT.count("await engine.launch_persistent("))
 
 print("RESULT:", sum(R), "/", len(R))
 sys.exit(0 if all(R) else 1)
