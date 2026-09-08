@@ -4559,6 +4559,8 @@ async def restart_browser() -> dict:
        in-memory only, so without this every restart forces re-login)
     3. Reap orphan stealth_browser.py processes (zombies from prior crashes)
     4. Tear down the dead context via _cleanup()
+    4b. Drop the cached preflight answers + any standing refusal, so a box the
+       operator has just fixed is re-sensed here instead of re-refused
     5. Spawn fresh browser via _ensure_session(_last_url)
     6. Restore cookies from the snapshot
     7. Re-open every tab in _tab_state; switch to the one marked is_current
@@ -4620,6 +4622,11 @@ async def restart_browser() -> dict:
     # 4. Tear down current (dead) session
     await _cleanup()
     notes.append("Cleaned up dead session state")
+
+    # 4b. Re-sense the preflight. This tool IS the operator's "I applied the
+    # remedy, try again" gesture, so it must not answer from a cached red: without
+    # this, a refusal stands for up to preflight.TTL_SECONDS after the box is fixed.
+    _preflight.clear_cache()
 
     # 5. Respawn — _ensure_session with last URL
     target_url = _last_url

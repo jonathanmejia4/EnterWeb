@@ -16,7 +16,7 @@ dirs. It asserts the four properties the unit exists for:
     guard 39 tools share) return the envelope instead of the "browser died"
     payload, and the CLI exits 1.
 """
-import io, os, subprocess, sys, tempfile
+import asyncio, io, os, subprocess, sys, tempfile
 
 os.environ["ENTERJOBS_DATA_DIR"] = os.path.abspath("wa_cache11")
 os.makedirs(os.environ["ENTERJOBS_DATA_DIR"], exist_ok=True)
@@ -26,7 +26,7 @@ sys.path.insert(0, os.path.abspath("wa_test"))
 
 import engines                                    # noqa: E402
 import hosts                                      # noqa: E402
-from mcp_server import _pins, doctor, preflight   # noqa: E402
+from mcp_server import _pins, app_paths, doctor, preflight   # noqa: E402
 
 CACHE = os.environ["ENTERJOBS_DATA_DIR"]
 R = []
@@ -55,6 +55,9 @@ ok("an explicit value still wins (setdefault), and is not reported as pinned by 
 
 # ── b. shape: six keys, a valid state, a slug on every non-green ─────────────
 before = sorted(os.listdir(CACHE))
+# the directory whose creation would flip data_dir() — and therefore the
+# diagnostic's own verdict — between run 1 and run 2. It must NOT appear.
+pinned_cache_before = os.path.isdir(str(_pins.CACHE))
 results = preflight.run_all(fresh=True)
 ok("run_all returns every instrument, in the documented order",
    [r["instrument"] for r in results] == list(preflight.INSTRUMENT_NAMES),
@@ -72,8 +75,13 @@ for r in results:
 # ── c. no side effects: two full runs create nothing under the state dir ─────
 preflight.run_all(fresh=True)
 after = sorted(os.listdir(CACHE))
+pinned_cache_after = os.path.isdir(str(_pins.CACHE))
 ok("running every instrument TWICE creates nothing under the state dir",
    before == after == [], f"{before} -> {after}")
+ok("no instrument created the launcher-pinned <web-agent>/.session_cache "
+   "(creating it would flip data_dir() and the diagnostic's own verdict)",
+   pinned_cache_before == pinned_cache_after,
+   f"{str(_pins.CACHE)}: {pinned_cache_before} -> {pinned_cache_after}")
 ok("no instrument called profiles_root()/cache_dir() (no 'profiles' dir appeared)",
    not os.path.isdir(os.path.join(CACHE, "profiles")))
 
@@ -105,6 +113,10 @@ ok("make_envelope produces the five-key refusal envelope with refused=True",
    sorted(envelope))
 ok("run_all(matrix=...) re-senses ONLY that instrument, bypassing its cache",
    preflight.refusal_for(preflight.run_all(matrix=lambda: []))["instrument"] == "engine_matrix")
+ok("...and the INJECTED answer is not written to the shared cache "
+   "(a fake red must never be served to the real launch path)",
+   preflight.refusal_for(preflight.run_all()) is None,
+   preflight.refusal_for(preflight.run_all()))
 try:
     preflight.raise_if_refused(fresh=True, matrix=lambda: [])
     raised = None
@@ -126,6 +138,26 @@ ok("state_dir is red/state_dir_missing for an explicit pin that does not exist",
 sd_ro = preflight.state_dir(pinned=CACHE, access=lambda p, m: False)
 ok("state_dir is red/state_dir_not_writable when the dir is not writable",
    sd_ro["state"] == "red" and sd_ro["reason"] == "state_dir_not_writable", sd_ro["reason"])
+
+# a `~`-containing pin is a SUPPORTED input shape (app_paths.data_dir() and
+# profile_dir() both expanduser their override, and `~/...` is the natural way to
+# write the var in .mcp.json). Reading it raw would make this REFUSAL instrument
+# red on a box that launches fine, i.e. refuse every browser tool.
+_home = os.path.expanduser("~")
+sd_tilde = preflight.state_dir(pinned="~")
+ok("a ~ pin is expanded, not read raw (it must not be a false red)",
+   sd_tilde["state"] == "green" and _home in sd_tilde["observed"], sd_tilde["observed"][:90])
+_prev_data_dir = os.environ["ENTERJOBS_DATA_DIR"]
+os.environ["ENTERJOBS_DATA_DIR"] = "~"
+try:
+    sd_env_tilde = preflight.state_dir()
+    ok("state_dir resolves ENTERJOBS_DATA_DIR exactly as app_paths.data_dir() does",
+       sd_env_tilde["state"] == "green"
+       and os.path.abspath(str(app_paths.data_dir())) == os.path.abspath(_home)
+       and _home in sd_env_tilde["observed"],
+       sd_env_tilde["observed"][:90])
+finally:
+    os.environ["ENTERJOBS_DATA_DIR"] = _prev_data_dir
 
 # browser_executable stays YELLOW while a bundled browser can still launch
 class _NoBrowsersHost:
@@ -218,6 +250,14 @@ preflight.set_standing_refusal(envelope)
 refused = sb._require_alive_browser()
 ok("with a refusal standing, EVERY tool guarded by it gets the envelope instead",
    refused == envelope and refused["refused"] is True, refused)
+# ...and through a REAL TOOL, not just the helper: audit_detectability's whole
+# body is `err = _require_alive_browser(); if err: return err` before it touches
+# the page, so under a standing refusal it must answer the envelope and never
+# reach the browser. (FastMCP wraps tools as FunctionTool; .fn is the coroutine.)
+tool_refused = asyncio.run(sb.audit_detectability.fn())
+ok("a tool guarded only by _require_alive_browser (audit_detectability) returns "
+   "the envelope under a standing refusal",
+   tool_refused == envelope and tool_refused["refused"] is True, tool_refused)
 ok("the two shapes are distinguishable by the 'refused' key alone",
    "refused" in refused and "refused" not in alive)
 preflight.set_standing_refusal(None)
@@ -232,6 +272,11 @@ ok("all four _ensure_session call sites return the envelope on PreflightRefusal"
    _src.count("except _preflight.PreflightRefusal as refusal:"))
 ok("the doctor tool and the preflight health key are registered",
    "async def doctor()" in _src and 'health["preflight"] = _preflight.health_summary()' in _src)
+ok("restart_browser really does clear the preflight cache (the recovery gesture "
+   "its docstring promises), before it respawns",
+   "_preflight.clear_cache()" in _src
+   and _src.index("_preflight.clear_cache()") < _src.index("# 5. Respawn"),
+   "_preflight.clear_cache()" in _src)
 _pre_src = io.open(os.path.join("wa_test", "mcp_server", "preflight.py"), encoding="utf-8").read()
 ok("no environment hook can fake a preflight failure: the ONLY env var any "
    "instrument reads is the pinned state dir",

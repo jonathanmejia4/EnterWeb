@@ -297,6 +297,8 @@ keyword argument with a real default (`engine_matrix(matrix=...)`, `state_dir(pi
 3. `_require_alive_browser()` — the guard the other 39 tools share — returns the STANDING envelope
    first, so they all answer with the refusal instead of "the browser died". It re-senses only once
    the refusal is older than the 30s TTL, so a box the operator has fixed stops being refused.
+   `restart_browser` — the "I applied the remedy, try again" gesture — calls `preflight.clear_cache()`
+   before it respawns, so recovery is immediate rather than waiting out that TTL.
 4. `get_system_health()` grows a `preflight` block (`counts`, `refusing`, `reason`, `attention[]`).
 
 **Two error shapes, told apart by one key.** `refused` is the discriminator:
@@ -435,7 +437,7 @@ see §3b; `BROWSER_CHANNEL=""` forces the bundled browser) · `BROWSER_VISIBLE=1
 sibling job-application fork — are **not used in this package**; everything here runs with
 `ARSENAL_LOCAL=1`.)
 
-Preflight adds **no** env var: an instrument that could be forced red from the environment would be a hole in the refusal gate (§3c). `ENTERJOBS_DATA_DIR` is the one variable the instruments read, and only to say which state dir they are judging.
+Preflight adds **no** env var: an instrument that could be forced red from the environment would be a hole in the refusal gate (§3c). `ENTERJOBS_DATA_DIR` is the one variable the instruments read, and only to say which state dir they are judging — resolved exactly as `app_paths.data_dir()` resolves it, `~` expansion included, so `ENTERJOBS_DATA_DIR=~/state` is judged as the directory it actually names.
 
 **Other knobs** (read by the stack): `STEALTH_PERSISTENT`, `STEALTH_PROFILE_POOL` / `_SIZE` / `_DIR`,
 `STEALTH_COPY_DOWNLOAD_NAME`, `STEALTH_NATIVE_DOWNLOADS`, `STEALTH_ENABLE_EXTENSIONS`,

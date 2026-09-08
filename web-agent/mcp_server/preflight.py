@@ -349,11 +349,17 @@ def state_dir(pinned=None, isdir=os.path.isdir, access=os.access):
     copy of the workspace.  `launch.py` closes that by pinning (and creating) the
     repo-relative dir; a bare CLI run does not, which is exactly what
     `state_dir_unpinned` reports.  This instrument NEVER creates the directory —
-    doing so would fix its own verdict behind the operator's back.
+    doing so would fix its own verdict behind the operator's back.  It resolves
+    the pin exactly as `app_paths.data_dir()` does, `~` expansion included.
     """
     target = pinned if pinned is not None else os.environ.get("ENTERJOBS_DATA_DIR")
     if not target:
         target = str(_pins.CACHE)
+    # `~` is a supported input shape: app_paths.data_dir() and profile_dir() both
+    # expanduser() their override, so an instrument that read the variable RAW
+    # would call a working `ENTERJOBS_DATA_DIR=~/state` box red and — state_dir
+    # being a REFUSAL instrument — refuse every browser tool on it.
+    target = os.path.expanduser(str(target))
     if not isdir(target):
         if os.path.abspath(target) == os.path.abspath(str(_pins.CACHE)):
             fallthrough = _hosts.resolve().platform_data_dir("EnterJobs")
@@ -491,8 +497,10 @@ def run_all(fresh=False, **injections) -> list:
 
     Each answer is cached for TTL_SECONDS so the launch-path check costs nothing
     on a warm server; `fresh=True` re-senses everything.  Passing an instrument's
-    own injectable kwarg always re-senses THAT instrument (and refreshes its
-    cache entry), which is how a test forces a state without an env hook.
+    own injectable kwarg always re-senses THAT instrument, which is how a test
+    forces a state without an env hook — and that INJECTED answer is deliberately
+    NOT written to the shared cache: a fake red must never be served to the next
+    non-fresh caller (i.e. to the real launch path) for the rest of the TTL.
     """
     now = time.monotonic()
     results = []
@@ -504,7 +512,8 @@ def run_all(fresh=False, **injections) -> list:
                 results.append(cached[0])
                 continue
         result = globals()[name](**kwargs)
-        _CACHE[name] = (result, now)
+        if not kwargs:                      # never cache an injected answer
+            _CACHE[name] = (result, now)
         results.append(result)
     return results
 
