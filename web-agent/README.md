@@ -14,9 +14,18 @@ citing research sources in gatekept library databases.**
     CUSTOM_FORM_ARSENAL.md       ← the tool-ladder knowledge (read by /do)
     arsenal.db                   ← on-device learned tactics (created on first write)
   web-agent/
+    hosts/                                     ← the host layer: every OS difference, resolved once
     mcp_server/  anti_detection/  applicator/   ← the copied engine
     requirements.txt
 ```
+
+### hosts/ — one interface, three operating systems
+`hosts.resolve()` returns the `Host` for this box (macOS / Windows / Linux) and every OS-specific
+behaviour hangs off it: profile locks, profile copies, cookie-jar reads, secure writes, the
+cross-process file lock, the launcher's exec-or-stay-alive, the process table, memory/CPU pressure,
+the clipboard, the OS file-open dialog, the app-data dir, device pixel ratio, and the Chrome
+executable search table. Engine code calls the host; it never branches on the OS itself.
+`ENTERWEB_HOST=macos|windows|linux` forces a host so the tests can exercise the other two.
 
 ## One-time setup
 The deps are already present in this machine's `python3.11` (shared with the job stack), so it works as-is.

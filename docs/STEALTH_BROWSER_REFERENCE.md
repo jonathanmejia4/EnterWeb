@@ -30,6 +30,13 @@ requirements.txt                 Python dependencies
 .mcp.json.example                MCP registration template — copy to .mcp.json and fill in
 
 web-agent/
+  hosts/                         THE HOST LAYER — every OS difference, in one place
+    __init__.py                  resolve() -> the Host for this box (ENTERWEB_HOST overrides it)
+    base.py                      the shared POSIX behaviour + the Host interface
+    macos.py                     macOS-only: memory_pressure/vm_stat, pbcopy, osascript,
+                                  ~/Library/Application Support, Retina DPR, the `ps -ax` fallback
+    windows.py                   every nt branch measured 2026-09-08 (see section 3a)
+    linux.py                     MacHost with the four macOS-only behaviours turned back off
   mcp_server/
     launch.py                    Entry point
     stealth_browser.py           The MCP server — defines all tools, the download CDP
@@ -74,6 +81,76 @@ docs/                            Reference docs (this file, field notes, spec do
 - `BROWSER_ENGINE=patchright` · `BROWSER_CHANNEL=chrome` (real Apple-signed Chrome — TCC-trusted for camera/mic, less detectable than bundled Chromium) · `BROWSER_VISIBLE=1` (headed; `HEADLESS = getenv("BROWSER_VISIBLE") != "1"`).
 - `launch_persistent_context` → logins/cookies/tabs persist + restore after crashes.
 - Stealth flags: `--disable-blink-features=AutomationControlled`, `--accept-lang=en-US,en`, `--font-render-hinting=none`, `--window-size`, sandbox **enabled** locally. Container-only: `--no-sandbox`, `--disable-gpu` (gated by `IS_DOCKER`/`RAILWAY_ENVIRONMENT`).
+
+---
+
+## 3a. The host layer (`web-agent/hosts/`)
+
+Every OS difference the engine has lives behind one object. `hosts.resolve()` is called once, at
+import, by `browser_pool.py`, `stealth_browser.py`, `launch.py` and `app_paths.py`; those four call
+the host instead of testing `os.name` / `sys.platform`. The public helper names they used to own
+(`_profile_lock_state`, `copy_profile_dir`, `profile_cookie_count`, `find_chrome_pid_for_profile`,
+`_pid_alive`, `_device_scale_factor`, `_check_memory_pressure`, `_check_cpu_pressure`, …) are all
+still there as thin delegations, so nothing that imported them broke.
+
+**What the Host owns:** `lock_state` · `clear_stale_lock` · `lock_names` / `copy_lock_names` ·
+`copy_profile_dir` · `cookie_db_candidates` / `cookie_count` · `secure_write_json` · `flock` ·
+`spawn_server` · `iter_processes` / `iter_chrome_processes` / `chrome_pid_for_profile` ·
+`is_chrome_process` · `pid_alive` · `parent_alive` · `kill` · `memory_pressure` / `cpu_pressure` ·
+`copy_to_clipboard` · `drive_file_open_dialog` · `platform_data_dir` · `device_scale_factor` ·
+`browser_executable` · `describe`.
+
+**The two pressure vocabularies are deliberately different** and must stay that way:
+`memory_pressure().level` ∈ {`none`,`warn`,`critical`}, `cpu_pressure().level` ∈
+{`none`,`moderate`,`high`,`critical`}. `stealth_browser._system_health` owns the severity map that
+bridges them (`{'none':0,'moderate':1,'warn':1,'warning':1,'high':2,'critical':3}` with a
+`.get(..., 1)` default) — it was added after a missing `warn` row raised KeyError inside
+`restart_browser` on an 80–90% RAM box.
+
+**Measured Windows facts** (Windows 11 / CPython 3.12.10 / Chrome 152, 2026-09-08), each carried by
+the method that implements it in `hosts/windows.py`:
+
+| fact | effect |
+|---|---|
+| Chrome holds `Default/Network/Cookies` (+ `-journal`, `Sessions/*`) with an exclusive share mode | copies raise `[WinError 32]`; even sqlite `immutable=1` fails → tolerant copy + temp-copy cookie read |
+| no `SingletonLock` symlink | the lock is `<user-data-dir>/lockfile` + the process table |
+| `os.execv` does not replace the process | `launch.py` stays alive as the server's parent |
+| NTFS has no POSIX mode bits | `chmod(0o600)` is cosmetic; the tests skip that assertion |
+| `psutil.getloadavg()` is `(0,0,0)` | CPU pressure uses `cpu_percent(1.0)` with 90/70/40 thresholds |
+| `os.kill(exited_pid, 0)` does not raise | the POSIX liveness idiom calls dead processes alive → psutil |
+| Windows does not reparent orphans and recycles pids | parent-liveness compares `create_time`, not `ppid<=1` |
+| the process name is `chrome.exe` | the case-sensitive `"Chrome" in name` test never matched |
+| there is no `fcntl` | the cross-process lock is `msvcrt.locking` |
+
+The last three were live Windows bugs with no `os.name` literal anywhere near them, so they were
+invisible to the closed-world grep; fixing them is a Windows **behaviour change** and the macOS/Linux
+paths are untouched.
+
+**The closed-world rule.** `web-agent/hosts/` is the only place in `web-agent/` allowed to name an
+operating system:
+
+```bash
+grep -rn "os.name\|sys.platform\|platform.system" web-agent --include=*.py
+```
+
+Hits belong under `web-agent/hosts/` only, plus two `os.name` skips inside the test suites
+(`signin_pref_test.py`, `mcp_cookie_json_test.py`) for the POSIX mode-bit assertions NTFS cannot
+satisfy. A second sweep catches OS-specific behaviour that carries no such literal:
+
+```bash
+grep -rn 'pbcopy\|osascript\|vm_stat\|memory_pressure\|SingletonLock\|lockfile\|chrome\.exe\|ctypes\.windll\|winreg\|fcntl\|msvcrt\|APPDATA\|XDG_\|Library/Application Support\|"ps"\|/usr/bin' web-agent --include=*.py
+```
+
+Outside `hosts/` that one may only hit prose (comments, docstrings, the `_check_memory_pressure`
+function name), `#!/usr/bin/env` shebangs, and `mcp_server/profile_upgrade/patch_pool.py` — a
+one-shot historical patch script that carries old engine source as string literals.
+
+**Testing another OS from this one.** `ENTERWEB_HOST=macos|windows|linux` forces `resolve()`, which is
+how `hosts_test.py` exercises all three hosts' pure-Python parts on one box. Anything that shells out
+to a binary the running OS lacks (pbcopy, vm_stat, `/usr/bin/memory_pressure`, osascript) prints an
+explicit `SKIP` line and is not counted as a pass. `_move_check.py` closes the rest of the gap: it
+extracts each moved body from `git show ee5f068:<path>` and from `hosts/`, and asserts the two syntax
+trees are identical, so the macOS paths that cannot RUN here are still proven unchanged.
 
 ---
 

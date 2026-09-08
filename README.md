@@ -45,23 +45,34 @@ PYTHON=.venv/Scripts/python ./run_tests.sh              # 7 suites, 94 checks
 Every wired directory owns its own cookie pool (`web-agent/.session_cache/`) and the named profiles
 inside it (`profiles/work`, `profiles/school`, ...) — `attach_profile("work")` launches Chrome on that
 identity, `save_profile("fun")` snapshots the live one, `set_default_profile` picks the one that
-launches by default in that directory. Windows specifics handled by the engine: Chrome holds
-`Network/Cookies` locked (profile copies skip locked files; the durable `<name>.cookies.json` carries
-the login), the profile lock is `lockfile` + the process table (no `SingletonLock` symlink), and
-`launch.py` keeps itself alive as the server's parent (there is no real `exec` on Windows).
+launches by default in that directory.
 
-Run the test suite (headless, throwaway profiles, ~1 min): `./run_tests.sh` (`./run_tests.sh quick` for
-the no-browser suites). Expected: 94 checks, all PASS.
+Every Windows-vs-macOS-vs-Linux difference lives in **`web-agent/hosts/`** — one `Host` object,
+resolved once at import, that the engine calls instead of branching. To see the OS-specific behaviour
+this box gets, and the measured fact behind each one, read `web-agent/hosts/windows.py`; the shared
+POSIX behaviour is `hosts/base.py`. Nothing outside that package may name an OS — the gate is
+
+```bash
+grep -rn "os.name\|sys.platform\|platform.system" web-agent --include=*.py
+```
+
+which must return hits only under `web-agent/hosts/` (plus two `os.name` skips inside the tests, for
+the POSIX file-mode assertions NTFS cannot satisfy). Enumerate from that command, not from memory.
+
+Run the test suite (headless, throwaway profiles, ~2 min): `./run_tests.sh` (`./run_tests.sh quick`
+for the no-browser suites). Expected: 8 suites, 202 checks, all PASS.
 
 ## Layout
 
 ```
 EnterWeb/
   install.sh                 installer / project wiring (see above)
-  run_tests.sh               test runner (7 suites, 94 checks)
+  run_tests.sh               test runner (8 suites, 202 checks)
   requirements.txt           Python deps (+ optional engines commented)
   .mcp.json.example          the server registration (relative launch.py = copy-safe)
   web-agent/                 THE ENGINE (identical in every installed workspace)
+    hosts/                   THE HOST LAYER — every OS difference, resolved once (see below)
+                             base.py (POSIX/shared) macos.py windows.py linux.py __init__.py:resolve()
     mcp_server/
       launch.py              self-locating launcher: pins every state path to <project>/web-agent/.session_cache
       stealth_browser.py     the MCP server (67 tools)

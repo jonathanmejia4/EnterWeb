@@ -15,7 +15,7 @@ if ! ln -s "$HERE/web-agent" wa_test 2>/dev/null || [ ! -e wa_test/mcp_server/st
   rm -rf wa_test; cp -r "$HERE/web-agent" wa_test; rm -rf wa_test/.session_cache
 fi
 export PYTHONDONTWRITEBYTECODE=1
-QUICK="signin_pref_test dialog_classify_test"
+QUICK="signin_pref_test dialog_classify_test hosts_test"
 ALL="$QUICK pool_test subprofile_test mcp_client_test mcp_cookie_json_test mcp_dialog_test"
 SUITES="$ALL"; [ "${1:-}" = "quick" ] && SUITES="$QUICK"
 fail=0

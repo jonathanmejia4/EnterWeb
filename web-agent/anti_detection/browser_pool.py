@@ -26,13 +26,23 @@ import json
 import logging
 import os
 import random
-import sqlite3
-import sys
 import time
 from contextlib import asynccontextmanager
 from typing import Optional
 
 logger = logging.getLogger(__name__)
+
+# ── the host layer: every OS difference this module used to branch on ─────────
+# `hosts` lives at web-agent/hosts. This file is imported as
+# anti_detection.browser_pool with web-agent on sys.path, but also from a temp
+# test copy, so put web-agent on the path defensively before importing it.
+import sys as _sys
+_WEB_AGENT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _WEB_AGENT_DIR not in _sys.path:
+    _sys.path.insert(0, _WEB_AGENT_DIR)
+from hosts import resolve as _resolve_host
+
+_host = _resolve_host()   # resolved ONCE per process; see web-agent/hosts/__init__.py
 
 # BrowserForge: realistic browser fingerprint generation.
 # Graceful fallback — all existing behaviour is preserved if the package is absent.
@@ -140,53 +150,22 @@ def _resolve_profile_dir() -> str:
 
 
 def _pid_alive(pid: int) -> bool:
-    """True if a process with this pid is currently alive."""
-    try:
-        os.kill(pid, 0)
-        return True
-    except (OSError, ProcessLookupError):
-        return False
-    except PermissionError:
-        return True  # exists, owned by someone else
+    """True if a process with this pid is currently alive. (host: Windows needs
+    psutil — os.kill(exited_pid, 0) does not raise there.)"""
+    return _host.pid_alive(pid)
 
 
 def _profile_lock_state(profile_dir: str) -> str:
-    """Classify the Chrome SingletonLock for profile_dir.
-
-    Chrome's SingletonLock is a symlink named '<host>-<pid>'. Returns:
-      'free'  — no lock (safe to launch)
-      'stale' — lock present but owning pid dead (safe after cleanup)
-      'live'  — lock present and owning pid alive (another browser holds it)
-    """
-    lock = os.path.join(profile_dir, "SingletonLock")
-    if os.name == "nt":
-        # Windows Chrome has no SingletonLock symlink: it holds <user-data-dir>/lockfile open.
-        # The truth is the process table — a live Chrome main process on this dir is 'live',
-        # a leftover lockfile with no such process is 'stale' (measured 2026-09-08).
-        if find_chrome_pid_for_profile(profile_dir) is not None:
-            return "live"
-        return "stale" if os.path.exists(os.path.join(profile_dir, "lockfile")) else "free"
-    if not os.path.islink(lock) and not os.path.exists(lock):
-        return "free"
-    try:
-        target = os.readlink(lock)  # e.g. 'MacBookAir-12345'
-        pid = int(target.rsplit("-", 1)[-1])
-    except (OSError, ValueError):
-        return "stale"  # unreadable/garbage lock — treat as stale
-    return "live" if _pid_alive(pid) else "stale"
+    """Classify the Chrome profile lock for profile_dir: 'free' | 'stale' | 'live'.
+    (host: POSIX reads the SingletonLock symlink, Windows the lockfile + process table.)"""
+    return _host.lock_state(profile_dir)
 
 
 def _clear_stale_profile_lock(profile_dir: str) -> None:
     """Remove Chrome's Singleton* lock files left by a hard crash so the next
-    launch_persistent_context() doesn't fail with 'profile in use'."""
-    for name in ("SingletonLock", "SingletonCookie", "SingletonSocket", "lockfile"):
-        p = os.path.join(profile_dir, name)
-        try:
-            if os.path.islink(p) or os.path.exists(p):
-                os.unlink(p)
-                logger.info("BrowserPool: cleared stale %s in %s", name, profile_dir)
-        except OSError as e:
-            logger.warning("BrowserPool: could not clear %s: %s", name, e)
+    launch_persistent_context() doesn't fail with 'profile in use'. (host: owns
+    the name list, which includes Windows' `lockfile`.)"""
+    _host.clear_stale_lock(profile_dir)
 
 
 # ── Persistent profile pool ───────────────────────────────────────────────────
@@ -274,8 +253,9 @@ def _wipe_stale_fallback_profiles() -> None:
 # wedged driver can be recovered by re-attaching over CDP (attach_pid). Everything here is
 # additive: STEALTH_DEBUG_PORT=0 and STEALTH_BLOCK_CHROME_SIGNIN=0 restore the old launch
 # byte-for-byte, and with no profiles/default.json the old profile resolution runs unchanged.
-_PROFILE_COPY_EXCLUDES = ("SingletonLock", "SingletonSocket", "SingletonCookie", "DevToolsActivePort",
-                          "lockfile",   # Chrome's Windows-side user-data-dir lock
+# lock/handshake names come from the host (they include Windows' `lockfile`);
+# the cache dirs are the same on every OS.
+_PROFILE_COPY_EXCLUDES = _host.copy_lock_names() + (
                           "Cache", "Code Cache", "GPUCache", "ShaderCache", "GrShaderCache",
                           "GraphiteDawnCache", "component_crx_cache", "extensions_crx_cache")
 
@@ -387,13 +367,9 @@ def write_named_cookie_json(name: str, cookies: list) -> Optional[str]:
                                path, len(old), len(cookies))
                 return None
             shutil.copy2(path, path + ".bak")
-        tmp = path + ".tmp"
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(cookies, fh)
-        os.replace(tmp, path)
-        os.chmod(path, 0o600)
-        return path
+        # (host: owns the atomic owner-only write — the 0o600 mode bits are real
+        # on POSIX and cosmetic on NTFS, which has none.)
+        return _host.secure_write_json(path, cookies)
     except Exception as e:
         logger.debug("BrowserPool: write_named_cookie_json skipped (%s)", e)
         return None
@@ -586,39 +562,10 @@ def profile_cookie_count(profile_dir: str) -> int:
     """Rows in <sub-profile>/Cookies (Default, or the managed sub-profile Chrome moved the account to).
     Read-only (immutable URI) so a live Chrome is never disturbed. 0 = none/absent, -1 = unreadable."""
     sub = detect_profile_directory(profile_dir) or "Default"
-    # modern Chrome keeps the jar at <sub>/Network/Cookies (the legacy <sub>/Cookies may be a
-    # stub or absent — on Windows it is absent, measured 2026-09-08)
-    candidates = [os.path.join(profile_dir, sub, "Network", "Cookies"), os.path.join(profile_dir, sub, "Cookies")]
-    dbs = [p for p in candidates if os.path.exists(p)]
-    if not dbs:
-        return 0
-
-    def _count(path: str) -> int:
-        con = sqlite3.connect(f"file:{path}?immutable=1", uri=True)
-        try:
-            return int(con.execute("select count(*) from cookies").fetchone()[0])
-        finally:
-            con.close()
-
-    best = -1
-    for db in dbs:
-        try:
-            best = max(best, _count(db))
-            continue
-        except Exception:
-            pass
-        # a live Chrome on Windows holds the jar with an exclusive share mode, so even an
-        # immutable open fails: read a temp copy instead (the copy may itself be refused —
-        # then the answer is honestly -1)
-        try:
-            import shutil as _shutil, tempfile as _tempfile
-            with _tempfile.TemporaryDirectory() as td:
-                tmp = os.path.join(td, "Cookies")
-                _shutil.copy2(db, tmp)
-                best = max(best, _count(tmp))
-        except Exception:
-            pass
-    return best
+    # (host: owns the jar candidates — modern Chrome writes <sub>/Network/Cookies
+    # and the legacy <sub>/Cookies is absent on Windows — and the temp-copy read
+    # a live Chrome's exclusive share mode forces there.)
+    return _host.cookie_count(profile_dir, sub)
 
 
 def list_named_profiles() -> list:
@@ -671,61 +618,17 @@ def set_default_profile_name(name: Optional[str]) -> None:
 
 
 def copy_profile_dir(src: str, dst: str) -> None:
-    """Copy a Chrome profile dir without locks/caches. dst is replaced if it exists."""
-    import shutil as _shutil
-    src, dst = os.path.realpath(src), os.path.abspath(dst)
-    if src == dst:
-        return
-    if os.path.exists(dst):
-        _shutil.rmtree(dst, ignore_errors=True)
-    skipped = []
-
-    def _copy_tolerant(s, d, *, follow_symlinks=True):
-        """copy2 that survives files a LIVE Chrome holds open with an exclusive share mode
-        (Windows: Network/Cookies, Cookies-journal, LOCK files -> [WinError 32]). The durable
-        <name>.cookies.json written alongside carries the login, so a skipped jar is not a
-        lost login; the skips are logged."""
-        try:
-            return _shutil.copy2(s, d, follow_symlinks=follow_symlinks)
-        except (PermissionError, OSError) as e:
-            skipped.append((s, str(e)))
-            return d
-
-    _shutil.copytree(src, dst, ignore=_shutil.ignore_patterns(*_PROFILE_COPY_EXCLUDES), symlinks=True,
-                     copy_function=_copy_tolerant)
-    if skipped:
-        logger.warning("BrowserPool: copy_profile_dir skipped %d locked file(s) (live Chrome): %s",
-                       len(skipped), [os.path.relpath(s, src) for s, _ in skipped][:8])
+    """Copy a Chrome profile dir without locks/caches. dst is replaced if it exists.
+    (host: owns the copy, including the tolerance for files a live Chrome holds
+    open with an exclusive share mode — [WinError 32] on Windows.)"""
+    _host.copy_profile_dir(src, dst, _PROFILE_COPY_EXCLUDES)
 
 
 def _iter_chrome_processes():
-    """Yield (pid, argv list) for Chrome/Chromium MAIN processes (no --type= renderer/helper)."""
-    try:
-        import psutil  # type: ignore
-        for proc in psutil.process_iter(["pid", "cmdline"]):
-            try:
-                argv = proc.info.get("cmdline") or []
-            except Exception:
-                continue
-            if argv and "--user-data-dir=" in " ".join(argv) and not any(a.startswith("--type=") for a in argv):
-                yield proc.info["pid"], argv
-        return
-    except ImportError:
-        pass
-    import subprocess as _sp
-    try:
-        out = _sp.run(["ps", "-ax", "-o", "pid=,command="], capture_output=True, text=True, timeout=10).stdout
-    except Exception:
-        return
-    for line in out.splitlines():
-        line = line.strip()
-        if "--user-data-dir=" not in line or "--type=" in line:
-            continue
-        pid_s, _, cmd = line.partition(" ")
-        try:
-            yield int(pid_s), cmd.split(" ")
-        except ValueError:
-            continue
+    """Yield (pid, argv list) for Chrome/Chromium MAIN processes (no --type= renderer/helper).
+    (host: owns the process table and the no-psutil fallback, which is POSIX-only
+    — `ps -ax` does not exist on Windows.)"""
+    yield from _host.iter_chrome_processes()
 
 
 def chrome_argv_for_pid(pid: int) -> list:
@@ -736,12 +639,8 @@ def chrome_argv_for_pid(pid: int) -> list:
 
 
 def find_chrome_pid_for_profile(profile_dir: str) -> Optional[int]:
-    want = os.path.realpath(profile_dir)
-    for pid, argv in _iter_chrome_processes():
-        for a in argv:
-            if a.startswith("--user-data-dir=") and os.path.realpath(a.split("=", 1)[1]) == want:
-                return pid
-    return None
+    """pid of the Chrome main process launched on this user-data-dir, or None."""
+    return _host.chrome_pid_for_profile(profile_dir)
 
 
 def _argv_value(argv: list, flag: str) -> Optional[str]:
@@ -857,31 +756,9 @@ def _random_viewport() -> dict:
 
 def _device_scale_factor() -> float:
     """Return device pixel ratio (DPR) appropriate for the current OS + display.
-
-    macOS Retina (logical width >=1440): DPR=2.0 — Retina laptops report logical
-        pixels (e.g. 1512x982 on M-series) but render at 2x. Setting DPR=2 on
-        the context matches what a real Mac user sees and avoids the 'DPR=1 on
-        macOS UA' fingerprint flag.
-
-    Windows: read GetDpiForSystem() — 96 = 100%, 120 = 125%, 144 = 150%,
-        192 = 200%. ~30% of Windows users run scaled displays; defaulting to
-        DPR=1 on a 150% scaled box is a strong bot signal. Falls back to 1.0
-        on Windows < 10 1607 (when the API is missing) or any ctypes failure.
-
-    Linux / other: 1.0 (let the browser auto-detect).
-    """
-    if sys.platform == "darwin":
-        return 2.0 if _SCREEN_W >= 1440 else 1.0
-    if sys.platform == "win32":
-        try:
-            import ctypes
-            # GetDpiForSystem is Windows 10 1607+. Falls back via except on older boxes.
-            dpi = ctypes.windll.user32.GetDpiForSystem()
-            return round(float(dpi) / 96.0, 2)
-        except Exception as exc:
-            logger.debug("BrowserPool: GetDpiForSystem failed (%s) — using DPR=1.0", exc)
-            return 1.0
-    return 1.0
+    (host: macOS Retina = 2.0 above 1440 logical px, Windows = GetDpiForSystem()/96,
+    Linux/other = 1.0. A DPR that contradicts the OS in the UA is a bot signal.)"""
+    return _host.device_scale_factor(_SCREEN_W)
 
 
 # Compute the launch-time viewport ONCE so the OS Chromium window size

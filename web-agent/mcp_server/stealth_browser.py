@@ -26,6 +26,14 @@ _JOB_SEARCH_DIR = _MCP_DIR.parent
 if str(_JOB_SEARCH_DIR) not in sys.path:
     sys.path.insert(0, str(_JOB_SEARCH_DIR))
 
+# The host layer (web-agent/hosts) owns every OS difference this server used to
+# branch on: the cross-process lock, the clipboard, the memory/CPU pressure
+# probes, the Chrome process-name test, the parent-liveness test, process kill,
+# and the OS file-open dialog. Resolved ONCE here.
+from hosts import resolve as _resolve_host
+
+_host = _resolve_host()
+
 # Prompt-injection detector source (SSOT, dual-mode: injected into the page here,
 # unit-tested directly under Node by tests/test_injection_scan_behavior.py).
 # Loaded once at import; tolerate absence so the server still boots if it's missing.
@@ -123,26 +131,27 @@ _NAMEMAP_PATH = STEALTH_INTERIM_DIR / ".namemap.json"
 
 def _namemap_update(guid_path: str, real_name) -> None:
     """Record (real_name set) or drop (real_name None) a GUID-interim -> real-name entry.
-    Best-effort, cross-process safe via flock (pooled instances share the interim dir)."""
+    Best-effort, cross-process safe via host.flock (pooled instances share the interim dir).
+
+    WINDOWS FIX (2026-09-08): this used to `import fcntl` inline under the blanket
+    `except Exception: pass` below, so on Windows the ImportError was swallowed
+    and the ENTIRE write was skipped — downloads silently lost their real names.
+    The lock now comes from the host (fcntl on POSIX, msvcrt.locking on Windows),
+    so the map is actually written on every OS."""
     try:
         STEALTH_INTERIM_DIR.mkdir(parents=True, exist_ok=True)
-        import fcntl
-        with open(STEALTH_INTERIM_DIR / ".namemap.lock", "w") as lockf:
-            fcntl.flock(lockf, fcntl.LOCK_EX)
-            try:
-                data = {}
-                if _NAMEMAP_PATH.exists():
-                    try:
-                        data = json.loads(_NAMEMAP_PATH.read_text() or "{}")
-                    except Exception:
-                        data = {}
-                if real_name is None:
-                    data.pop(guid_path, None)
-                else:
-                    data[guid_path] = real_name
-                _NAMEMAP_PATH.write_text(json.dumps(data))
-            finally:
-                fcntl.flock(lockf, fcntl.LOCK_UN)
+        with _host.flock(STEALTH_INTERIM_DIR / ".namemap.lock"):
+            data = {}
+            if _NAMEMAP_PATH.exists():
+                try:
+                    data = json.loads(_NAMEMAP_PATH.read_text() or "{}")
+                except Exception:
+                    data = {}
+            if real_name is None:
+                data.pop(guid_path, None)
+            else:
+                data[guid_path] = real_name
+            _NAMEMAP_PATH.write_text(json.dumps(data))
     except Exception:
         pass
 
@@ -235,17 +244,10 @@ def _sweep_orphaned_downloads(min_age_s: int = 30) -> int:
 
 
 async def _copy_to_clipboard(text: str) -> None:
-    """Copy `text` to the macOS clipboard via pbcopy (best-effort, non-blocking).
-    Used to drop a completed download's filename on the clipboard for easy pasting."""
-    if sys.platform != "darwin" or not text:
-        return
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            "pbcopy", stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
-        await proc.communicate(text.encode("utf-8"))
-    except Exception as e:
-        logger.warning("clipboard copy failed: %s", e)
+    """Copy `text` to the system clipboard (best-effort, non-blocking). Used to
+    drop a completed download's filename on the clipboard for easy pasting.
+    (host: pbcopy on macOS, an explicit no-op elsewhere.)"""
+    await _host.copy_to_clipboard(text)
 
 
 async def _enable_native_downloads(page) -> None:
@@ -704,225 +706,53 @@ except ImportError as _ps_err:
     )
 
 
-def _run_probe(cmd: list) -> str:
-    """Helper: run a shell probe, return stdout (or empty string on failure).
-
-    Used only by macOS fast-paths (memory_pressure, sysctl, vm_stat). Every
-    caller has a psutil fallback so Windows / Linux never hit this.
-    """
-    try:
-        import subprocess
-        return subprocess.run(
-            cmd, capture_output=True, text=True, timeout=2,
-        ).stdout
-    except Exception:
-        return ""
-
-
-def _get_macos_pressure() -> "str | None":
-    """Return 'normal' | 'warn' | 'critical' from /usr/bin/memory_pressure.
-
-    macOS-only fast-path. Returns None on any failure (command missing, timeout,
-    parse fail, non-Darwin platform) so callers fall back to psutil.
-    """
-    if sys.platform != "darwin":
-        return None
-    import subprocess
-    import re as _re
-    try:
-        r = subprocess.run(
-            ["/usr/bin/memory_pressure"],
-            capture_output=True, text=True, timeout=2,
-        )
-        if r.returncode != 0:
-            return None
-        out = r.stdout.lower()
-        # Honour explicit level keywords first (future-proof if Apple adds them)
-        if "critical" in out:
-            return "critical"
-        if "warn" in out:
-            return "warn"
-        # Parse "system-wide memory free percentage: N%"
-        m = _re.search(r"memory free percentage:\s*(\d+)%", out)
-        if m:
-            free_pct = int(m.group(1))
-            if free_pct >= 20:
-                return "normal"
-            if free_pct >= 10:
-                return "warn"
-            return "critical"
-        # If any percentage line exists, treat as normal (tool ran successfully)
-        if "%" in out:
-            return "normal"
-        return None
-    except (FileNotFoundError, subprocess.TimeoutExpired, Exception):
-        return None
-
-
 def _check_memory_pressure() -> dict:
-    """Return memory pressure level + metrics.
-
-    Cross-platform: psutil drives every metric. On macOS we additionally
-    consult /usr/bin/memory_pressure for the authoritative kernel-level
-    pressure reading (matches Activity Monitor's pressure graph) since
-    psutil's swap+free heuristic underestimates pressure on aggressive-
-    compression macOS.
+    """Memory pressure level + metrics.
 
     Return shape (unchanged):
       level      "none" | "warn" | "critical"
       swap_pct   int
       free_mb    int
-      detail     str  (source=macos_pressure | psutil)
-    """
-    swap_pct = 0
-    free_mb = 0
-    compressed_mb = 0  # only available on macOS via vm_stat
+      detail     str  (source=macos_pressure | source=psutil | source=none)
 
-    # --- Always gather metrics via psutil first (works on every OS) ---
-    if _PSUTIL_AVAILABLE:
-        try:
-            vm = psutil.virtual_memory()
-            sm = psutil.swap_memory()
-            free_mb = int(vm.available / (1024 * 1024))
-            if sm.total > 0:
-                swap_pct = int((sm.used / sm.total) * 100)
-        except Exception:
-            pass
-
-    # --- macOS: also probe vm_stat for compressor pages (heuristic input) ---
-    if sys.platform == "darwin":
-        import re
-        try:
-            vm_out = _run_probe(["vm_stat"])
-            if vm_out:
-                page_size_m = re.search(r"page size of (\d+) bytes", vm_out)
-                page_size = int(page_size_m.group(1)) if page_size_m else 16384
-                comp_m = re.search(r"Pages used by compressor:\s+(\d+)", vm_out)
-                comp_pages = int(comp_m.group(1)) if comp_m else 0
-                compressed_mb = (comp_pages * page_size) // (1024 * 1024)
-        except Exception:
-            pass
-
-    # --- Primary path: macOS authoritative pressure signal ---
-    mac_pressure = _get_macos_pressure()
-    if mac_pressure is not None:
-        level_map = {"normal": "none", "warn": "warn", "critical": "critical"}
-        level = level_map.get(mac_pressure, "none")
-        detail = (
-            f"source=macos_pressure pressure={mac_pressure} "
-            f"swap {swap_pct}% used, {free_mb} MB free"
-        )
-        return {"level": level, "swap_pct": swap_pct, "free_mb": free_mb, "detail": detail}
-
-    # --- Fallback path: psutil-driven thresholds (Linux + Windows + macOS w/o memory_pressure) ---
-    if not _PSUTIL_AVAILABLE:
-        return {"level": "none", "swap_pct": 0, "free_mb": 0,
-                "detail": "source=none psutil unavailable"}
-
-    # Use percent (cross-platform) thresholds calibrated for general workstations.
-    try:
-        mem_pct = float(psutil.virtual_memory().percent)
-    except Exception:
-        mem_pct = 0.0
-
-    if mem_pct >= 90:
-        level = "critical"
-    elif mem_pct >= 80:
-        level = "warn"
-    elif (swap_pct > 95 and free_mb < 30 and compressed_mb > 4096):
-        level = "critical"
-    elif (swap_pct > 85 and free_mb < 60) or compressed_mb > 5120:
-        level = "warn"
-    else:
-        level = "none"
-
-    detail = (
-        f"source=psutil mem_pct={mem_pct:.0f}% swap {swap_pct}% used, "
-        f"{free_mb} MB free"
-        + (f", {compressed_mb} MB compressed" if compressed_mb else "")
-    )
-    return {"level": level, "swap_pct": swap_pct, "free_mb": free_mb, "detail": detail}
+    (host: macOS consults /usr/bin/memory_pressure + vm_stat first — psutil's
+    swap+free heuristic underestimates pressure on aggressive-compression macOS
+    — and every OS shares the psutil thresholds underneath.)"""
+    return _host.memory_pressure()
 
 
 def _check_cpu_pressure() -> dict:
-    """Cross-platform CPU pressure check via psutil.
+    """CPU pressure level + metrics.
 
-    On Linux + macOS uses psutil.getloadavg() (1-min load ÷ ncpu).
-    On Windows getloadavg returns (0,0,0) — fall back to psutil.cpu_percent(1.0)
-    and treat 90/70/40 as critical/high/moderate.
+    Return shape (unchanged):
+      level      "none" | "moderate" | "high" | "critical"   <- NOTE: a DIFFERENT
+                 vocabulary from _check_memory_pressure's; _system_health's
+                 severity map is the bridge between them.
+      load_1m    float
+      ncpu       int
+      ratio      float
+      detail     str  (source=getloadavg | source=cpu_percent)
 
-    Thresholds (1-min load ÷ ncpu, where applicable):
-      critical: ratio > 1.2
-      high:     ratio > 0.9
-      moderate: ratio > 0.6
-      none:     otherwise
-    """
-    load_1m = 0.0
-    ncpu = 1
-    detail = "unknown"
-
-    if not _PSUTIL_AVAILABLE:
-        return {"level": "none", "load_1m": 0.0, "ncpu": 1, "ratio": 0.0,
-                "detail": "psutil unavailable"}
-
-    try:
-        ncpu = max(1, psutil.cpu_count(logical=True) or 1)
-    except Exception:
-        ncpu = 1
-
-    if sys.platform == "win32":
-        # getloadavg is unreliable on Windows — use cpu_percent over 1s window.
-        try:
-            cpu_pct = float(psutil.cpu_percent(interval=1.0))
-        except Exception as e:
-            return {"level": "none", "load_1m": 0.0, "ncpu": ncpu, "ratio": 0.0,
-                    "detail": f"cpu_percent failed: {e}"}
-        if cpu_pct >= 90:
-            level = "critical"
-        elif cpu_pct >= 70:
-            level = "high"
-        elif cpu_pct >= 40:
-            level = "moderate"
-        else:
-            level = "none"
-        # Translate cpu_pct back into a synthetic "load" so the return shape stays stable.
-        synth_load = round((cpu_pct / 100.0) * ncpu, 2)
-        detail = f"source=cpu_percent cpu_pct={cpu_pct:.0f}% ncpu={ncpu}"
-        return {"level": level, "load_1m": synth_load, "ncpu": ncpu,
-                "ratio": round(cpu_pct / 100.0, 2), "detail": detail}
-
-    # Linux + macOS path
-    try:
-        load_avg = psutil.getloadavg()
-        load_1m = float(load_avg[0])
-        detail = f"source=getloadavg load_1m={load_1m:.2f} ncpu={ncpu} ratio={load_1m/ncpu:.2f}"
-    except Exception as e:
-        detail = f"probe failed: {e}"
-
-    ratio = load_1m / ncpu if ncpu > 0 else 0.0
-    if ratio > 1.2:
-        level = "critical"
-    elif ratio > 0.9:
-        level = "high"
-    elif ratio > 0.6:
-        level = "moderate"
-    else:
-        level = "none"
-
-    return {"level": level, "load_1m": load_1m, "ncpu": ncpu,
-            "ratio": round(ratio, 2), "detail": detail}
+    (host: POSIX uses getloadavg()/ncpu; Windows uses cpu_percent(1.0), because
+    getloadavg returns (0,0,0) there — measured 2026-09-08.)"""
+    return _host.cpu_pressure()
 
 
 def _server_owns_browser(proc) -> bool:
     """True if this stealth_browser.py server owns a live browser — i.e. has a
-    Google Chrome (non-Helper) descendant process. Uncertain → True (never reap)."""
+    Chrome (non-Helper) descendant process. Uncertain → True (never reap).
+
+    (host: owns the process-name test. WINDOWS FIX 2026-09-08 — the name here is
+    `chrome.exe`, which the old case-sensitive `"Chrome" in nm` never matched, so
+    this protection never fired on Windows and the reaper could take a browser
+    away from a live server.)"""
     try:
         for ch in proc.children(recursive=True):
             try:
                 nm = ch.name() or ""
             except psutil.Error:
                 continue
-            if "Chrome" in nm and "Helper" not in nm:
+            if _host.is_chrome_process(nm):
                 return True
         return False
     except psutil.Error:
@@ -932,7 +762,8 @@ def _server_owns_browser(proc) -> bool:
 def _check_orphan_mcps() -> dict:
     """Find TRUE-ORPHAN stealth_browser.py servers to reap. Two conditions BOTH required:
       1. browserless — no Chrome child (an in-use browser is never yanked away), AND
-      2. parent dead — its Claude Code instance is gone (ppid<=1, reparented to init).
+      2. parent dead — its Claude Code instance is gone (POSIX: ppid<=1, reparented
+         to init; Windows: no reparenting, so the parent's create_time decides).
     A browserless server with a LIVE parent is just an active instance that hasn't
     opened a browser (e.g. one that closed it) — reaping it is pointless (the harness
     respawns it) and disruptive, so it is KEPT. Excludes the current process.
@@ -949,7 +780,6 @@ def _check_orphan_mcps() -> dict:
             try:
                 cmdline = proc.info.get("cmdline") or []
                 pid = proc.info.get("pid")
-                ppid = proc.info.get("ppid")
             except (psutil.NoSuchProcess, psutil.AccessDenied, KeyError):
                 continue
             if not cmdline or pid is None or pid == my_pid:
@@ -967,11 +797,10 @@ def _check_orphan_mcps() -> dict:
                 continue
             # (2) Keep browserless servers whose parent is still alive — that's a live
             #     idle instance; reaping just makes the harness respawn it (whack-a-mole).
-            try:
-                parent_alive = bool(ppid) and ppid > 1 and psutil.pid_exists(ppid)
-            except Exception:
-                parent_alive = True  # uncertain → keep
-            if parent_alive:
+            #     (host: POSIX reads the reparent-to-init convention (ppid<=1);
+            #     Windows does not reparent and recycles pids, so it compares the
+            #     parent's create_time against the child's instead.)
+            if _host.parent_alive(proc):
                 continue
             # browserless AND parent-dead = genuine abandoned zombie → reap.
             pids.append(pid)
@@ -5313,17 +5142,17 @@ async def _shutdown_attached_browser(timeout: float = 6.0) -> bool:
         pass
     pool._attached_browser = None
     if pid:
-        import signal as _signal
+        # (host: pid_alive is psutil-backed on Windows, where os.kill(pid, 0) does
+        # not raise for an exited process; and host.kill is a graceful SIGTERM on
+        # POSIX but necessarily TerminateProcess on Windows, which has no
+        # graceful form.)
         for _ in range(15):
             if not bp._pid_alive(pid):
                 break
             await asyncio.sleep(0.2)
         else:
-            try:
-                os.kill(pid, _signal.SIGTERM)
-                logger.info("attached Chrome pid %s did not exit on Browser.close; sent SIGTERM", pid)
-            except Exception:
-                pass
+            if _host.kill(pid):
+                logger.info("attached Chrome pid %s did not exit on Browser.close; asked the OS to end it", pid)
     return True
 
 
@@ -5958,45 +5787,11 @@ async def upload_file_os_dialog(file_path: str, wait_for_dialog_ms: int = 1500) 
     Returns: {success: bool, platform: str, error: str | null}
 
     Linux/Windows automation deferred (would need xdotool / pyautogui).
+
+    (host: MacHost drives System Events via osascript; every other host returns
+    this same shape with success=False and the "not yet implemented" error.)
     """
-    import platform as _platform
-    plat = _platform.system()
-    if plat != "Darwin":
-        return {
-            "success": False,
-            "platform": plat,
-            "error": f"OS dialog automation not yet implemented for {plat} (macOS only initial scope)"
-        }
-    if not os.path.exists(file_path):
-        return {"success": False, "platform": plat, "error": f"file not found: {file_path}"}
-
-    import subprocess
-
-    await asyncio.sleep(wait_for_dialog_ms / 1000.0)
-
-    apple_script = f'''
-    tell application "System Events"
-        keystroke "g" using {{command down, shift down}}
-        delay 0.4
-        keystroke "{file_path}"
-        delay 0.4
-        keystroke return
-        delay 0.5
-        keystroke return
-    end tell
-    '''
-    try:
-        result = subprocess.run(
-            ["osascript", "-e", apple_script],
-            capture_output=True, text=True, timeout=12
-        )
-        if result.returncode != 0:
-            return {"success": False, "platform": plat, "error": f"osascript: {result.stderr[:300]}"}
-        return {"success": True, "platform": plat, "error": None}
-    except subprocess.TimeoutExpired:
-        return {"success": False, "platform": plat, "error": "osascript timed out (12s)"}
-    except Exception as e:
-        return {"success": False, "platform": plat, "error": str(e)[:500]}
+    return await _host.drive_file_open_dialog(file_path, wait_for_dialog_ms)
 
 
 @mcp.tool()

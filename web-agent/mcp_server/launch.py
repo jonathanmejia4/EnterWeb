@@ -70,19 +70,17 @@ if os.environ.get("STEALTH_LAUNCH_DEBUG"):
     print(f"[launch] ENTERJOBS_DATA_DIR={os.environ['ENTERJOBS_DATA_DIR']}", file=sys.stderr)
     print(f"[launch] STEALTH_PROFILE_DIR={os.environ['STEALTH_PROFILE_DIR']}", file=sys.stderr)
 
-# execv REPLACES this process, so the MCP stdio pipes pass straight through to
-# the real server — no wrapper sitting in the middle of the protocol.
-#
-# Windows has no real exec: os.execv spawns a NEW process (new pid) and terminates this
-# one, so the server ends up with a dead parent and a pid the MCP client never launched.
-# Measured 2026-09-08: the handshake still works, but restart_browser's orphan reaper
-# then sees a parent-dead server and the client reports "Connection closed". Keep this
-# launcher alive as the server's parent instead: inherited stdio handles carry the
-# protocol unchanged, and the exit code is forwarded.
-if os.name == "nt":
-    import subprocess
-    try:
-        raise SystemExit(subprocess.call([sys.executable, str(TARGET), *sys.argv[1:]]))
-    except KeyboardInterrupt:
-        raise SystemExit(130)
-os.execv(sys.executable, [sys.executable, str(TARGET), *sys.argv[1:]])
+# Hand this process over to the real server. The host layer owns HOW:
+#   POSIX   — execv REPLACES this process, so the MCP stdio pipes pass straight
+#             through to the real server, with no wrapper sitting in the middle
+#             of the protocol.
+#   Windows — there is no real exec (os.execv spawns a NEW pid and terminates
+#             this one, leaving the server parentless and restart_browser's
+#             orphan reaper dropping the connection), so the launcher stays
+#             alive as the server's parent and forwards the exit code.
+# See web-agent/hosts/windows.py: WindowsHost.spawn_server (measured 2026-09-08).
+if str(WEB_AGENT) not in sys.path:
+    sys.path.insert(0, str(WEB_AGENT))
+from hosts import resolve as _resolve_host
+
+_resolve_host().spawn_server([sys.executable, str(TARGET), *sys.argv[1:]])
