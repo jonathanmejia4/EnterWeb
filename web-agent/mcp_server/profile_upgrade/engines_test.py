@@ -210,6 +210,12 @@ def _effective(v):
 # and read the BROWSER_ENGINE it computes — the same thing a critic measures.
 from anti_detection import browser_compat as _bc
 _HERE = (_bc.CAMOUFOX_AVAILABLE, _bc.PATCHRIGHT_AVAILABLE, _bc.PLAYWRIGHT_AVAILABLE)
+# The ruled divergence exists only where BOTH chromium engines are installed:
+# that is the only case where main's `elif PATCHRIGHT_AVAILABLE:` shadowed an
+# explicit playwright preference. With patchright absent, main's rule and the
+# shim both answer "playwright" and there is nothing to diverge. Gate on the
+# box, not on this box — f2b already does the same with forced availability.
+_diverges_here = _HERE[1] and _HERE[2]
 _divergent = []
 for _label, _val in _ENGINE_ROWS:
     _set_env(BROWSER_ENGINE=_val, BROWSER_CHANNEL=None)
@@ -221,12 +227,15 @@ for _label, _val in _ENGINE_ROWS:
         _old = "ImportError"
     if _new != _old:
         _divergent.append(_label)
-    ok(f"BROWSER_ENGINE={_label}: shim gives {_new!r}, main's rule gives {_old!r}"
-       + ("  <- the one ruled change (R-A)" if _label == "playwright" else ""),
-       (_new == _old) if _label != "playwright" else (_old == "patchright" and _new == "playwright"),
-       f"avail cam/pat/pw={_HERE}")
-ok("exactly one of the 8 values diverges from main, and it is 'playwright'",
-   _divergent == ["playwright"], _divergent)
+    if _label == "playwright" and _diverges_here:
+        _want, _note = (_old == "patchright" and _new == "playwright"), "  <- the one ruled change (R-A)"
+    else:
+        _want, _note = (_new == _old), ""
+    ok(f"BROWSER_ENGINE={_label}: shim gives {_new!r}, main's rule gives {_old!r}" + _note,
+       _want, f"avail cam/pat/pw={_HERE}")
+ok("exactly the ruled row diverges from main on this box"
+   + (" ('playwright')" if _diverges_here else " (none: not both chromium engines here)"),
+   _divergent == (["playwright"] if _diverges_here else []), (_divergent, _HERE))
 _restore_env()
 importlib.reload(_bc)
 ok("browser_compat is back to this box's real selection after the table",

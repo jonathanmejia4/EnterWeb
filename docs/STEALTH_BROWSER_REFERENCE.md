@@ -9,8 +9,9 @@
 ## 1. What it is
 
 An **MCP (stdio) server** that drives **Patchright** (a hardened Playwright fork) running **real
-Google Chrome** with a full anti-detection stack. Claude = brain; this = body. **67 tools** in the
-packaged server (`web-agent/mcp_server/`). ~5,600 lines.
+Google Chrome** with a full anti-detection stack. Claude = brain; this = body. The packaged server
+(`web-agent/mcp_server/`) exposes whatever `grep -c '^@mcp.tool'
+web-agent/mcp_server/stealth_browser.py` counts — 66 as of this commit.
 
 This package is a portable, self-contained fork of a larger internal engine. That larger engine
 also has a job-application-automation variant with a served, cross-user arsenal API and a rotating
@@ -241,7 +242,11 @@ honoured only the `camoufox` preference and let patchright override an explicit 
 
 ---
 
-## 4. The 67 tools (grouped)
+## 4. The tools (grouped)
+
+The authoritative count is `grep -c '^@mcp.tool' web-agent/mcp_server/stealth_browser.py`
+(66 as of this commit); the groups below are the map, not the tally.
+
 - **Navigation:** `stealth_navigate` · `go_back` · `list_tabs` · `switch_to_tab` · `close_tab` · `close_browser` · `restart_browser` · `wait_for_stability`
 - **Perception (visionless):** `snapshot_page` · `scrape_page_text` · `take_screenshot` · `inspect_dom` · `get_iframe_content`
 - **Forms:** `fill_field` · `fill_standard_fields` · `fill_quick_answers` · `fill_custom_answer` · `get_custom_questions` · `select_option` · `pick_from_dropdown` · `pick_and_refill_cascade` · `click_element` · `find_and_click_apply` · `scroll_page` · `scroll_in_region`
