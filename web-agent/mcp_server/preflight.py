@@ -397,7 +397,9 @@ def state_dir(pinned=None, isdir=os.path.isdir, access=os.access, exists=os.path
     # `~` is a supported input shape: app_paths.data_dir() and profile_dir() both
     # expanduser() their override, so an instrument that read the variable RAW
     # would call a working `ENTERJOBS_DATA_DIR=~/state` box red and — state_dir
-    # being a REFUSAL instrument — refuse every browser tool on it.
+    # being a REFUSAL instrument — refuse every browser tool on it.  This is
+    # `Path(x).expanduser()`'s rule (data_dir()'s exact line) minus its
+    # RuntimeError on an unresolvable `~user`: an instrument reports, never raises.
     target = os.path.expanduser(str(target))
     if isdir(target):
         if not access(target, os.W_OK):

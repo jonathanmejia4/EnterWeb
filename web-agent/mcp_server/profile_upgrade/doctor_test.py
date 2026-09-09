@@ -137,9 +137,10 @@ ok("a red REFUSAL instrument raises PreflightRefusal carrying the envelope",
 # browser tool. RED is therefore reserved for what no launch can fix by itself.
 # An EXPLICIT pin that does not exist yet is YELLOW: the launch path has always
 # created that tree on first use (launch.py mkdirs its pins; browser_pool's
-# _resolve_profile_dir / app_paths.cache_dir create on demand), and both browser
-# suites configure exactly that shape — ENTERJOBS_DATA_DIR=<...>/wa_cacheN, never
-# created by the test. Refusing it would break a configuration that launches.
+# _resolve_profile_dir / app_paths.cache_dir create on demand), and mcp_client_test
+# configures exactly that shape — it spawns the server with
+# ENTERJOBS_DATA_DIR=<tmp>/wa_cache2, which does not exist until a tool call makes
+# it. Refusing it would break a configuration that launches.
 _sd_tmp = tempfile.mkdtemp(prefix="ew_doctor_state_")
 _sd_missing = os.path.join(_sd_tmp, "not_yet", "state")
 _sd_file = os.path.join(_sd_tmp, "a_file")

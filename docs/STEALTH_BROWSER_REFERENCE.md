@@ -284,8 +284,9 @@ writes a probe file.
 **The same rule is why a missing state dir is only yellow.** `state_dir` is a REFUSAL instrument, so
 every red there takes away every browser tool — and an explicit `ENTERJOBS_DATA_DIR` pointing at a
 directory that does not exist YET is a configuration that has always launched: `launch.py` mkdirs its
-pins, `browser_pool._resolve_profile_dir()` and `app_paths.cache_dir()` create on demand, and both
-browser suites point the variable at a `wa_cacheN` they never create. So that case reports
+pins, `browser_pool._resolve_profile_dir()` and `app_paths.cache_dir()` create on demand, and
+`mcp_client_test.py` spawns the server with `ENTERJOBS_DATA_DIR` set to a `wa_cache2` that does not
+exist at spawn — the first tool call is what creates it. So that case reports
 `state_dir_missing_creatable` (yellow, no refusal) whenever the nearest existing ancestor is writable,
 and the instrument still creates nothing: saying "the first launch creates it" IS the report. Red is
 kept for what no launch can fix by itself — nothing pinned, an unwritable ancestor, a file where the
