@@ -1412,7 +1412,7 @@ class BrowserPool:
             elif _st == "live":
                 raise RuntimeError(
                     f"profile {profile_name!r} at {profile_dir} is locked by a live Chrome "
-                    f"(see SingletonLock); close it or attach_pid to it instead")
+                    f"(see {'/'.join(_host.lock_names())}); close it or attach_pid to it instead")
             logger.info("BrowserPool: using named profile %r at %s", profile_name, profile_dir)
         elif _explicit or not _pool_on:
             # Explicit per-instance profile (e.g. the autoapply loop) or pool disabled

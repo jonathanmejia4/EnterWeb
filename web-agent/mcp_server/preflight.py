@@ -30,8 +30,11 @@ Every instrument returns exactly six keys:
 
 RULES THIS MODULE OBEYS (they are load-bearing, not style)
 ----------------------------------------------------------
-* NO SIDE EFFECTS.  No instrument creates a directory, writes a probe file, or
-  launches anything.  `browser_pool.profiles_root()` and `app_paths.cache_dir()`
+* NO SIDE EFFECTS on anything that outlives the call or lives under the state
+  dir.  No instrument creates a directory or writes a probe file there, and none
+  launches anything.  (host_lock_selftest is the one that touches disk at all: a
+  throwaway system-temp dir it removes in a finally — it can never flip this
+  module's own verdict.)  `browser_pool.profiles_root()` and `app_paths.cache_dir()`
   both end in `os.makedirs`, so calling either from here would CREATE
   `<web-agent>/.session_cache/profiles`, which makes `.session_cache` exist,
   which flips `app_paths.data_dir()` from the machine-wide app-data dir to the
