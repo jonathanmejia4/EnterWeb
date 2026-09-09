@@ -978,7 +978,8 @@ async def _do_init_session():
     REFUSAL instrument raises PreflightRefusal, whose envelope the four
     _ensure_session call sites return to the client. Sensing is cached for 30s,
     so a warm server pays nothing per call, and the refusal is remembered as the
-    STANDING one so the 39 tools that guard with _require_alive_browser() answer
+    STANDING one so every tool that guards with _require_alive_browser() (count them
+    with: grep -c '= _require_alive_browser()' mcp_server/stealth_browser.py) answers
     with the same envelope rather than "the browser died".
     """
     global _page, _context, _pool, _pa, _adapter

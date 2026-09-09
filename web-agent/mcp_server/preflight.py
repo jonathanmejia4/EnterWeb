@@ -1,6 +1,6 @@
 """mcp_server.preflight — the pilot's checklist as pure, injectable instruments.
 
-Eleven instruments, each sensing ONE thing that has to be true before a
+The instruments in INSTRUMENT_NAMES (that tuple is the count), each sensing ONE thing that has to be true before a
 browser-touching call can succeed: the interpreter, the two library lines this
 server is pinned against (fastmcp 2.x, mcp 1.x), the engine x channel matrix,
 the real browser binary, the bundled fallback browser, psutil, node for the
@@ -379,9 +379,9 @@ def state_dir(pinned=None, isdir=os.path.isdir, access=os.access, exists=os.path
               refusal.  The launch path has always created that tree on first
               use (`launch.py` mkdirs its pins; `browser_pool._resolve_profile_dir`
               and `app_paths.cache_dir` create on demand), so refusing it would
-              take away a configuration that launches today — mcp_client_test and
-              mcp_cookie_json_test both point ENTERJOBS_DATA_DIR at a `wa_cacheN`
-              they never create.  The instrument says "it will be created"; it
+              take away a configuration that launches today — mcp_client_test
+              points ENTERJOBS_DATA_DIR at a `wa_cacheN` it never creates before
+              spawning the server.  The instrument says "it will be created"; it
               does not create it.
       red     only the states no launch can fix by itself:
               `state_dir_unpinned`        nothing pinned — data_dir() would fall

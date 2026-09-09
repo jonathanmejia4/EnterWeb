@@ -280,7 +280,7 @@ unpinned state dir that quietly shared one cookie jar between workspaces. `prefl
 EnterCad answer (the shape it copies is `cadmcp/preflight.py` in the separate EnterCad repo, not a path in this one): sense first, then **refuse
 with a remedy** — never hang, never half-attach.
 
-**Eleven instruments**, evaluated in this order, each returning exactly six keys
+**The instruments** (`python -c "import sys; sys.path.insert(0,'web-agent'); from mcp_server import preflight; print(len(preflight.INSTRUMENT_NAMES))"` is the count), evaluated in this order, each returning exactly six keys
 (`instrument`, `state`, `reason`, `observed`, `remedy`, `evaluated_at`) with `state` one of
 `green` / `yellow` / `red` and `reason` a stable machine slug (`""` iff green):
 
