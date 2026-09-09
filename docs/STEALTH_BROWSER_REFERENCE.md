@@ -33,6 +33,8 @@ requirements.txt                 Python dependencies
 .mcp.json.example                MCP registration template — copy to .mcp.json and fill in
 
 web-agent/
+  README.md                      the engine-side view of hosts/, engines/ and the doctor
+  requirements.txt               the engine's own dependency list
   hosts/                         THE HOST LAYER — every OS difference, in one place
     __init__.py                  resolve() -> the Host for this box (ENTERWEB_HOST overrides it)
     base.py                      the shared POSIX behaviour + the Host interface
@@ -52,7 +54,7 @@ web-agent/
     launch.py                    Entry point
     _pins.py                     the self-relative path pinning launch.py and doctor.py SHARE
                                   (create=True for the launcher, create=False for the doctor)
-    preflight.py                 THE INSTRUMENTS - eleven side-effect-free probes + the refusal
+    preflight.py                 THE INSTRUMENTS - the side-effect-free probes + the refusal
                                   envelope the launch path raises (see section 3c)
     doctor.py                    the CLI over those instruments: the table, the matrix, the host
     stealth_browser.py           The MCP server — defines all tools, the download CDP
@@ -61,7 +63,7 @@ web-agent/
     _security_middleware.py      Guardrails wrapped around tool calls
     injection_scan.cjs           Prompt-injection scanner — reads all untrusted text,
                                   de-obfuscates it, classifies attack_class
-    profile_upgrade/             THE TEST SUITES (the ten run_tests.sh runs: signin_pref,
+    profile_upgrade/             THE TEST SUITES (what run_tests.sh runs: signin_pref,
                                   dialog_classify, hosts, engines, doctor, pool, subprofile,
                                   mcp_client, mcp_cookie_json, mcp_dialog) + _move_check.py and
                                   _moved_bodies.json (the hosts/ move gate, run standalone) + the
@@ -328,15 +330,16 @@ being silently dropped.
 **The refusal path**, end to end:
 
 1. `_do_init_session()` calls `preflight.raise_if_refused()` BEFORE the pool is touched. A red among
-   the five REFUSAL instruments (`python_version`, `fastmcp_line`, `engine_matrix`,
+   the REFUSAL instruments (`python_version`, `fastmcp_line`, `engine_matrix`,
    `browser_executable`, `state_dir`) raises `PreflightRefusal(envelope)`; results are cached 30s, so
    a warm server pays nothing.
 2. The four `_ensure_session(...)` call sites (`stealth_navigate`, `restart_browser`,
    `attach_profile`, `attach_pid`) catch it and return `refusal.envelope` as the tool's result.
 3. `_require_alive_browser()` — the guard the rest of the browser tools share
-   (`grep -c '= _require_alive_browser()' web-agent/mcp_server/stealth_browser.py`) — returns the STANDING envelope
-   first, so they all answer with the refusal instead of "the browser died". It re-senses only once
-   the refusal is older than the 30s TTL, so a box the operator has fixed stops being refused.
+   (`grep -c '= _require_alive_browser()' web-agent/mcp_server/stealth_browser.py`) — returns the
+   STANDING envelope first, so they all answer with the refusal instead of "the browser died".
+   It re-senses only once the refusal is older than the 30s TTL, so a box the operator has fixed
+   stops being refused.
    `restart_browser` — the "I applied the remedy, try again" gesture — calls `preflight.clear_cache()`
    before it respawns, so recovery is immediate rather than waiting out that TTL.
 4. `get_system_health()` grows a `preflight` block (`counts`, `refusing`, `reason`, `attention[]`).
@@ -407,7 +410,9 @@ survived the solver. Logic in `web-agent/applicator/page_map.py`.
 
 ## 6. Anti-detection + the gate (live audit — all PASS)
 `audit_detectability()` (driver in `web-agent/mcp_server/stealth_browser.py`; logic in
-`web-agent/anti_detection/detectability_audit.py`; manual = `/audit-browser`). Verified:
+`web-agent/anti_detection/detectability_audit.py`; manual = `/audit-browser`). This record was
+taken on the macOS / Apple-M1 box, which is why its Chrome version differs from the
+measured-Windows table in section 3a. Verified:
 - `navigator.webdriver === false` (native getter) · UA↔platform↔Client-Hints agree (Chrome 149) ·
   WebGL real Apple M1 Metal · **CDP `Runtime.enable` leak: clean** (the one real vendors gate on) ·
   worker↔main consistent · key-by-key human typing (88ms stddev).

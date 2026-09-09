@@ -75,7 +75,7 @@ Flags: `--force` (overwrite existing skill files), `--python <interpreter>` (wha
 python web-agent/mcp_server/doctor.py
 ```
 
-It prints the eleven preflight instruments, the engine x channel matrix and the resolved host —
+It prints one row per preflight instrument, the engine x channel matrix and the resolved host —
 launching nothing and creating nothing — and exits 1 if anything is red. Read the states as:
 
 - **green** — that precondition holds.
@@ -84,7 +84,7 @@ launching nothing and creating nothing — and exits 1 if anything is red. Read 
   a pinned state dir that does not exist YET (`state_dir_missing_creatable` — the first launch creates
   it, exactly as it always has) are all yellow.
 - **red** — a precondition the operator must fix. Every red and yellow row carries the exact command
-  that clears it. If one of the five REFUSAL instruments is red, browser tools refuse instead of
+  that clears it. If one of the REFUSAL instruments is red, browser tools refuse instead of
   hanging (see "How an agent uses it" below).
 
 Run bare it reports `state_dir` red with reason `state_dir_unpinned` and exits 1, which is the truth:
@@ -171,7 +171,7 @@ EnterWeb/
     mcp_server/
       launch.py              self-locating launcher: pins every state path to <project>/web-agent/.session_cache
       _pins.py               that pinning, shared — launch.py creates + pins, doctor.py only pins
-      preflight.py           eleven side-effect-free instruments + the refusal envelope
+      preflight.py           the side-effect-free instruments + the refusal envelope
       doctor.py              `python web-agent/mcp_server/doctor.py` — the table, the matrix, the host
       stealth_browser.py     the MCP server (count: `grep -c '^@mcp.tool' web-agent/mcp_server/stealth_browser.py`)
       app_paths.py           where state lives: ENTERJOBS_DATA_DIR, else the repo cache, else app-data
@@ -219,15 +219,15 @@ EnterWeb/
 - **Check the box first:** the `doctor` tool runs the same instruments as
   `python web-agent/mcp_server/doctor.py` and answers "can this box launch a browser, and if not, what
   is the exact command that fixes it" — without launching or creating anything.
-- **Preflight / refusal:** before the browser is ever launched the server runs eleven instruments
-  (interpreter, fastmcp line, engine matrix, browser binary, state dir, …). If one of the five
+- **Preflight / refusal:** before the browser is ever launched the server runs every instrument
+  (interpreter, fastmcp line, engine matrix, browser binary, state dir, …). If one of the
   REFUSAL instruments — `python_version`, `fastmcp_line`, `engine_matrix`, `browser_executable`,
   `state_dir` — is red, the tool does not hang or half-attach; it returns
 
   ```jsonc
   {"refused": true, "instrument": "fastmcp_line", "reason": "fastmcp_major_unsupported",
-   "observed": "fastmcp 4.1.0 - this server is written against the 2.x API",
-   "remedy": "pip install 'fastmcp>=2.14,<3'"}
+   "observed": "fastmcp 4.1.0 — this server is written against the 2.x API",
+   "remedy": "pip install \"fastmcp>=2.14,<3\""}
   ```
 
   and every browser tool keeps returning it until the remedy is applied. `remedy` is the command to

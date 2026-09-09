@@ -68,10 +68,10 @@ On Windows use a dedicated venv (`python -m venv .venv`, then `.venv/Scripts/pyt
 engine targets fastmcp 2.x and a machine-wide fastmcp 3/4 breaks it.
 Then **restart Claude Code in this folder** so it loads `.mcp.json` + the `/do` skill.
 
-Check the box first: `python web-agent/mcp_server/doctor.py` (or the `doctor` tool) prints eleven
-preflight instruments, the engine x channel matrix and the resolved host, launches nothing, creates
+Check the box first: `python web-agent/mcp_server/doctor.py` (or the `doctor` tool) prints one row per
+preflight instrument, the engine x channel matrix and the resolved host, launches nothing, creates
 nothing, and exits 1 on any red — each red and yellow carries the exact command that clears it. Those
-same instruments gate the launch path: if one of the five refusal instruments (`python_version`,
+same instruments gate the launch path: if one of the refusal instruments (`python_version`,
 `fastmcp_line`, `engine_matrix`, `browser_executable`, `state_dir`) is red, a browser tool returns
 `{refused: true, instrument, reason, observed, remedy}` instead of hanging or half-attaching
 (`refused` is what distinguishes it from the "browser died, call restart_browser" payload; `remedy`
