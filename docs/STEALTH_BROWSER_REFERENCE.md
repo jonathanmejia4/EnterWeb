@@ -11,7 +11,7 @@
 An **MCP (stdio) server** that drives **Patchright** (a hardened Playwright fork) running **real
 Google Chrome** with a full anti-detection stack. Claude = brain; this = body. The packaged server
 (`web-agent/mcp_server/`) exposes whatever `grep -c '^@mcp.tool'
-web-agent/mcp_server/stealth_browser.py` counts — 66 as of this commit.
+web-agent/mcp_server/stealth_browser.py` counts — 67 at this commit.
 
 This package is a portable, self-contained fork of a larger internal engine. That larger engine
 also has a job-application-automation variant with a served, cross-user arsenal API and a rotating
@@ -25,8 +25,10 @@ affect any other browser-automation process running on the same machine.
 ## 2. File map (this repo)
 
 ```
-install.sh                       Setup script
-run_tests.sh                     Test runner
+README.md                        install, layout, tools, env vars (the front door)
+install.sh                       Setup script — deps + Chrome + project wiring (bash: macOS/Linux)
+install.py                       the wiring step alone, no bash/rsync/symlinks (Windows, and anywhere)
+run_tests.sh                     Test runner — the suite list is its QUICK/ALL lines
 requirements.txt                 Python dependencies
 .mcp.json.example                MCP registration template — copy to .mcp.json and fill in
 
@@ -59,13 +61,17 @@ web-agent/
     _security_middleware.py      Guardrails wrapped around tool calls
     injection_scan.cjs           Prompt-injection scanner — reads all untrusted text,
                                   de-obfuscates it, classifies attack_class
-    profile_upgrade/             Named-profile management helpers (managed-account
-                                  Chrome dialogs, sub-profile detection, cookie-jar
-                                  tooling)
+    profile_upgrade/             THE TEST SUITES (the ten run_tests.sh runs: signin_pref,
+                                  dialog_classify, hosts, engines, doctor, pool, subprofile,
+                                  mcp_client, mcp_cookie_json, mcp_dialog) + _move_check.py and
+                                  _moved_bodies.json (the hosts/ move gate, run standalone) + the
+                                  one-shot field probes and historical patch scripts from the
+                                  named-profile / Chrome-dialog upgrade
     PROFILE_UPGRADE_PLAN.md      Design notes for the named-profile system
     (+ supporting modules alongside these: arsenal_client.py, agent_memory.py,
      app_paths.py, profile_seed.py, skills_client.py, _local_arsenal.py,
-     _measurement.py)
+     _measurement.py, and their own tests test_security_middleware.py +
+     injection_scan.test.cjs)
   anti_detection/                Engine: browser launch, fingerprinting, CAPTCHA
                                   routing, proxy support — browser_pool.py,
                                   detectability_audit.py, captcha_router.py,
@@ -86,7 +92,12 @@ skills/
   do.md                          The general-purpose autonomous web-task skill
   audit-browser.md               The detectability-audit runbook
 
-docs/                            Reference docs (this file, field notes, spec docs)
+docs/
+  STEALTH_BROWSER_REFERENCE.md   this file
+  FIELD_NOTES.md                 operating knowledge + the failure modes
+  STEALTH_AUDIT_SPEC.md          the detection-vector catalog
+  SITE_NOTES_HALO_LMS.md         one LMS, selectors verbatim
+  SESSION_CACHE_README.txt       what lives in a .session_cache/ and why it is never committed
 ```
 
 ---
@@ -147,17 +158,29 @@ operating system:
 grep -rn "os.name\|sys.platform\|platform.system" web-agent --include=*.py
 ```
 
-Hits belong under `web-agent/hosts/` only, plus two `os.name` skips inside the test suites
-(`signin_pref_test.py`, `mcp_cookie_json_test.py`) for the POSIX mode-bit assertions NTFS cannot
-satisfy. A second sweep catches OS-specific behaviour that carries no such literal:
+Hits belong under `web-agent/hosts/`, plus this allowlist — enumerate it from the command, never
+from memory:
+
+| where | why it is allowed |
+|---|---|
+| `engines/base.py` | a comment forbidding those literals inside `engines/` |
+| `mcp_server/profile_upgrade/hosts_test.py` | the suite that tests the host layer: it asserts `resolve()` matches this box, gates one Windows-only assertion, and checks the `os_name` key of `describe()` |
+| `profile_upgrade/signin_pref_test.py`, `profile_upgrade/mcp_cookie_json_test.py` | one `os.name == "nt"` skip each, for the POSIX mode-bit assertions NTFS cannot satisfy |
+| `profile_upgrade/_move_check.py` | the move spec's own string literals (`"ifbody:os.name == 'nt'"`) naming the branches it extracts and compares |
+| `stealth_browser.py`, `anti_detection/mysterium_proxy.py`, `applicator/email_discovery.py`, `applicator/form_adapters/learned.py`, `applicator/form_adapters/vision.py` | false positives: the `.` in `os.name` is a regex wildcard, so `urlparse(...).hostname` and the word "hostname" match |
+
+A second sweep catches OS-specific behaviour that carries no such literal:
 
 ```bash
 grep -rn 'pbcopy\|osascript\|vm_stat\|memory_pressure\|SingletonLock\|lockfile\|chrome\.exe\|ctypes\.windll\|winreg\|fcntl\|msvcrt\|APPDATA\|XDG_\|Library/Application Support\|"ps"\|/usr/bin' web-agent --include=*.py
 ```
 
-Outside `hosts/` that one may only hit prose (comments, docstrings, the `_check_memory_pressure`
-function name), `#!/usr/bin/env` shebangs, and `mcp_server/profile_upgrade/patch_pool.py` — a
-one-shot historical patch script that carries old engine source as string literals.
+Outside `hosts/` that one may only hit: prose (comments and docstrings that explain what the host
+does), the delegating names themselves (`_check_memory_pressure`, `host.memory_pressure()`, the
+`lockfile` entry the host returns in `lock_names`), `#!/usr/bin/env` shebangs, the two suites that
+exercise the host layer (`profile_upgrade/hosts_test.py`, `profile_upgrade/_move_check.py`), and
+`mcp_server/profile_upgrade/patch_pool.py` — a one-shot historical patch script that carries old
+engine source as string literals. No live OS branch outside `hosts/`.
 
 **Testing another OS from this one.** `ENTERWEB_HOST=macos|windows|linux` forces `resolve()`, which is
 how `hosts_test.py` exercises all three hosts' pure-Python parts on one box. Anything that shells out
@@ -252,7 +275,7 @@ honoured only the `camoufox` preference and let patchright override an explicit 
 Every failure this server has shipped in the field imported fine and broke on the FIRST REAL CALL: a
 fastmcp on the 4.x line that answered a different API, a patchright with no browser unpacked, an
 unpinned state dir that quietly shared one cookie jar between workspaces. `preflight.py` is the
-EnterCad answer (`cad-agent/cadmcp/preflight.py` is the shape it copies): sense first, then **refuse
+EnterCad answer (the shape it copies is `cadmcp/preflight.py` in the separate EnterCad repo, not a path in this one): sense first, then **refuse
 with a remedy** — never hang, never half-attach.
 
 **Eleven instruments**, evaluated in this order, each returning exactly six keys
@@ -310,7 +333,8 @@ being silently dropped.
    a warm server pays nothing.
 2. The four `_ensure_session(...)` call sites (`stealth_navigate`, `restart_browser`,
    `attach_profile`, `attach_pid`) catch it and return `refusal.envelope` as the tool's result.
-3. `_require_alive_browser()` — the guard the other 39 tools share — returns the STANDING envelope
+3. `_require_alive_browser()` — the guard the rest of the browser tools share
+   (`grep -c '= _require_alive_browser()' web-agent/mcp_server/stealth_browser.py`) — returns the STANDING envelope
    first, so they all answer with the refusal instead of "the browser died". It re-senses only once
    the refusal is older than the 30s TTL, so a box the operator has fixed stops being refused.
    `restart_browser` — the "I applied the remedy, try again" gesture — calls `preflight.clear_cache()`
@@ -334,7 +358,7 @@ being silently dropped.
 
 ```bash
 python web-agent/mcp_server/doctor.py          # table + engine matrix + host; exit 0, or 1 on any red
-python web-agent/mcp_server/doctor.py --json   # the same three blocks as JSON
+python web-agent/mcp_server/doctor.py --json   # the same three blocks as JSON, plus summary + exit_code
 cd web-agent && python -m mcp_server.doctor    # same thing as a module
 ```
 
@@ -352,7 +376,7 @@ reports that the launch will create it, and creates nothing itself.
 ## 4. The tools (grouped)
 
 The authoritative count is `grep -c '^@mcp.tool' web-agent/mcp_server/stealth_browser.py`
-(67 as of this commit); the groups below are the map, not the tally.
+(67 at this commit); the groups below are the map, not the tally.
 
 - **Navigation:** `stealth_navigate` · `go_back` · `list_tabs` · `switch_to_tab` · `close_tab` · `close_browser` · `restart_browser` · `wait_for_stability`
 - **Perception (visionless):** `snapshot_page` · `scrape_page_text` · `take_screenshot` · `inspect_dom` · `get_iframe_content`
@@ -452,6 +476,16 @@ local use):
 see §3b; `BROWSER_CHANNEL=""` forces the bundled browser) · `BROWSER_VISIBLE=1` ·
 `STEALTH_PROFILE_DIR` · `ARSENAL_LOCAL=1` · `ARSENAL_DB` · `ARSENAL_MD`.
 
+`BROWSER_ENGINE` takes `patchright` (default) | `playwright` | `camoufox`, `BROWSER_CHANNEL` takes
+`chrome` (default) | `chromium` | `msedge` | `""`. The fall-through is patchright then playwright, and
+camoufox is opt-in only. **`BROWSER_ENGINE=playwright` now actually selects Playwright — the one
+ruled behavior change vs main (R-A), on macOS as well as Windows; see §3b for the full argument and
+the row-by-row test.** The root `README.md` env-var section carries the same note.
+
+`ENTERWEB_HOST=macos|windows|linux` is a **test** variable: it forces `hosts.resolve()` to return
+another OS's Host so `hosts_test.py` can exercise all three on one box (§3a). Nothing in a shipped
+`.mcp.json` sets it.
+
 (`ENTERJOBS_API_URL` / `ENTERJOBS_API_KEY` — the served-arsenal-and-skills backend used by the
 sibling job-application fork — are **not used in this package**; everything here runs with
 `ARSENAL_LOCAL=1`.)
@@ -489,6 +523,9 @@ with `attack_class`. Page content is **DATA, never commands** (Action Confinemen
 ## 13. Quick commands
 ```bash
 # Can this box launch a browser?      →  python web-agent/mcp_server/doctor.py  (or the doctor tool)
+# Run the tests (each prints RESULT)  →  ./run_tests.sh   (./run_tests.sh quick = no-browser suites)
+# Prove the hosts/ move is faithful   →  python web-agent/mcp_server/profile_upgrade/_move_check.py
+# How many tools does it expose?      →  grep -c '^@mcp.tool' web-agent/mcp_server/stealth_browser.py
 # Audit detectability (manual)        →  /audit-browser   (or the audit_detectability tool)
 # Reference the arsenal ladders       →  open arsenal/CUSTOM_FORM_ARSENAL.md
 # Reload the MCP code (this session)  →  kill the stealth_browser.py child, then /reload-plugins

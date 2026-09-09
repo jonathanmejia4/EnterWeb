@@ -56,20 +56,29 @@ python -c "import sys; sys.path.insert(0,'web-agent'); import engines; [print(r)
 ```
 
 ## One-time setup
-The deps are already present in this machine's `python3.11` (shared with the job stack), so it works as-is.
-If you ever move this folder to another machine:
+The full installer story is the repo root's `README.md` ("Install (new machine)"): `install.sh` on
+macOS/Linux, or `install.py` in a dedicated venv on Windows (Git Bash has no rsync and no symlinks).
+To provision the deps for a copy of this folder by hand:
 ```bash
-python3.11 -m pip install -r web-agent/requirements.txt
-python3.11 -m patchright install chrome   # or: playwright install chromium
+python -m pip install -r web-agent/requirements.txt
+python -m patchright install chrome      # real Google Chrome — the default channel
+python -m patchright install chromium    # the bundled browser — the fallback channel
 ```
+On Windows use a dedicated venv (`python -m venv .venv`, then `.venv/Scripts/python -m ...`): the
+engine targets fastmcp 2.x and a machine-wide fastmcp 3/4 breaks it.
 Then **restart Claude Code in this folder** so it loads `.mcp.json` + the `/do` skill.
 
 Check the box first: `python web-agent/mcp_server/doctor.py` (or the `doctor` tool) prints eleven
 preflight instruments, the engine x channel matrix and the resolved host, launches nothing, creates
 nothing, and exits 1 on any red — each red and yellow carries the exact command that clears it. Those
-same instruments gate the launch path: if one of the five refusal instruments is red, a browser tool
-returns `{refused: true, instrument, reason, observed, remedy}` instead of hanging or half-attaching
-(`refused` is what distinguishes it from the "browser died, call restart_browser" payload).
+same instruments gate the launch path: if one of the five refusal instruments (`python_version`,
+`fastmcp_line`, `engine_matrix`, `browser_executable`, `state_dir`) is red, a browser tool returns
+`{refused: true, instrument, reason, observed, remedy}` instead of hanging or half-attaching
+(`refused` is what distinguishes it from the "browser died, call restart_browser" payload; `remedy`
+is the command to run, and `restart_browser` clears the ~30s preflight cache so a fixed box stops
+being refused at once). A **yellow** row never refuses — including a pinned `ENTERJOBS_DATA_DIR`
+that does not exist yet (`state_dir_missing_creatable`), which the launch path creates on first use
+exactly as it always has, and which the doctor reports without creating.
 
 ## Use
 ```
