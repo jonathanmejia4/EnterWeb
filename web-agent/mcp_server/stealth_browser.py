@@ -2151,6 +2151,99 @@ def _is_double_typed(final: str, value: str) -> bool:
     )
 
 
+def _norm_ws(s: str) -> str:
+    """Collapse whitespace runs so contenteditable innerText (which renders paragraph
+    breaks as blank lines) compares equal to the '\\n'-separated value we wrote."""
+    import re as _re
+    return _re.sub(r"\s+", " ", (s or "").replace("\r\n", "\n")).strip()
+
+
+async def _is_contenteditable(selector: str) -> bool:
+    """True when the first match is a contenteditable host (Teams/CKEditor/ProseMirror/
+    Quill), i.e. NOT an <input>/<textarea>/<select>. Those editors have no .value —
+    every tier's `input_value()` read throws on them, which is the bug behind the
+    Teams double-type (fix-24): a tier WROTE successfully, the read threw, the cascade
+    called it a failure and the next tier typed the whole text again."""
+    try:
+        return bool(await _page.evaluate(
+            """(sel) => { const el = document.querySelector(sel); if (!el) return false;
+                 const t = el.tagName; if (t === 'INPUT' || t === 'TEXTAREA' || t === 'SELECT') return false;
+                 return !!el.isContentEditable; }""",
+            selector,
+        ))
+    except Exception:
+        return False
+
+
+async def _read_field_value(selector: str) -> str:
+    """Element-agnostic read of a field's current text. `.value` for input/textarea/
+    select; `innerText` for contenteditable hosts; `textContent` otherwise. Never
+    throws — returns '' when the element is missing. Replaces bare `input_value()`
+    reads in the fill cascade so a contenteditable write is verified, not mis-scored."""
+    try:
+        v = await _page.evaluate(
+            """(sel) => { const el = document.querySelector(sel); if (!el) return '';
+                 const t = el.tagName;
+                 if (t === 'INPUT' || t === 'TEXTAREA' || t === 'SELECT') return el.value == null ? '' : String(el.value);
+                 if (el.isContentEditable) return String(el.innerText == null ? (el.textContent || '') : el.innerText);
+                 return String(el.textContent || ''); }""",
+            selector,
+        )
+        return (v or "").replace("\r\n", "\n")
+    except Exception:
+        return ""
+
+
+def _field_matches(final: str, value: str, contenteditable: bool) -> bool:
+    """Exact-or-prefix match used by the tiers; whitespace-normalized for contenteditable."""
+    if contenteditable:
+        f, v = _norm_ws(final), _norm_ws(value)
+    else:
+        f, v = final, value
+    if v == "":
+        return f == ""
+    return f == v or (len(v) >= 5 and f.startswith(v[:5]) and len(f) <= len(v) + 2)
+
+
+async def _already_holds(selector: str, value: str, contenteditable: bool) -> str | None:
+    """Idempotence guard for the cascade (fix-24). Before a tier writes, look at what
+    the field ALREADY holds:
+      - exactly the intended value  -> 'present'  (do not write again)
+      - the value twice             -> 'doubled'  (a prior tier double-typed; repair)
+      - anything else               -> None       (proceed to write)
+    Escalating tiers used to retype blindly; on editors whose reads threw, that is
+    exactly how one fill produced two copies of the text."""
+    cur = await _read_field_value(selector)
+    if contenteditable:
+        cur_n, val_n = _norm_ws(cur), _norm_ws(value)
+    else:
+        cur_n, val_n = cur, value
+    if val_n and cur_n == val_n:
+        return "present"
+    if val_n and _is_double_typed(cur_n, val_n):
+        return "doubled"
+    return None
+
+
+async def _clear_and_type_once(selector: str, value: str) -> None:
+    """Repair path for a doubled contenteditable: trusted select-all + delete on the
+    focused host, then ONE human-cadence typing pass (fill() for long text)."""
+    from applicator.human_behavior import human_keyboard_type
+    el = await _page.query_selector(selector)
+    if el:
+        try:
+            await el.focus()
+        except Exception:
+            pass
+    await _page.keyboard.press("Control+A")
+    await _page.keyboard.press("Delete")
+    await asyncio.sleep(0.2)
+    if len(value) <= 150:
+        await human_keyboard_type(_page, value)
+    else:
+        await _page.locator(selector).first.fill(value, timeout=5000)
+
+
 async def _commit_and_verify(selector: str, value: str, do_commit: bool = True) -> dict:
     """Commit a freshly-written field value the way a real user would, then verify
     it actually persisted — the missing step behind Arsenal Ladders A/D/F.
@@ -2213,11 +2306,27 @@ async def _commit_and_verify(selector: str, value: str, do_commit: bool = True) 
                     selector,
                 )
         await asyncio.sleep(0.45)  # settle for framework re-render after blur/commit
-        el = await _page.query_selector(selector)
-        final = await el.input_value() if el else ""
+        # fix-24: element-agnostic read. `input_value()` throws on contenteditable
+        # editors (Teams/CKEditor), which used to turn a successful write into a
+        # "failed" tier and make the next tier type the text a second time.
+        ce = await _is_contenteditable(selector)
+        final = await _read_field_value(selector)
+        if ce:
+            final_cmp, value_cmp = _norm_ws(final), _norm_ws(value)
+        else:
+            final_cmp, value_cmp = final, value
 
         # Ladder F — double-type correction (Patchright keyboard fires twice on some widgets)
-        if _is_double_typed(final, value):
+        if ce and _is_double_typed(final_cmp, value_cmp):
+            try:
+                await _clear_and_type_once(selector, value)
+                await asyncio.sleep(0.3)
+                final = await _read_field_value(selector)
+                final_cmp = _norm_ws(final)
+                corrected = "double_type"
+            except Exception:
+                pass
+        elif _is_double_typed(final, value):
             try:
                 await _page.evaluate(
                     """([sel, val]) => {
@@ -2237,14 +2346,14 @@ async def _commit_and_verify(selector: str, value: str, do_commit: bool = True) 
                     [selector, value],
                 )
                 await asyncio.sleep(0.3)
-                el = await _page.query_selector(selector)
-                final = await el.input_value() if el else ""
+                final = await _read_field_value(selector)
+                final_cmp = final
                 corrected = "double_type"
             except Exception:
                 pass  # keep the doubled final; persisted check below will report False
 
         return {
-            "persisted": _value_persisted(final, value),
+            "persisted": _value_persisted(final_cmp, value_cmp),
             "final_value": final,
             "corrected": corrected,
         }
@@ -2328,6 +2437,12 @@ async def fill_field(selector: str, value: str, use_autocomplete: bool = False, 
     # char-by-char would itself look robotic AND take minutes. The threshold
     # keeps human typing where it's scrutinized and paste where it's natural.
     HUMAN_TYPE_MAX_CHARS = 150
+    # fix-24: know the element kind up front. contenteditable hosts (Teams, CKEditor,
+    # ProseMirror, Quill) have no .value: every `input_value()` read below used to
+    # throw, the tier was scored "failed" even though its WRITE landed, and the next
+    # tier typed the text again → two copies. Now every read is element-agnostic and
+    # every tier checks what the field already holds before writing.
+    contenteditable = await _is_contenteditable(selector)
     tier1_err = "not_attempted"
     try:
         locator = _page.locator(selector).first
@@ -2339,11 +2454,13 @@ async def fill_field(selector: str, value: str, use_autocomplete: bool = False, 
             # empty value (a deliberate clear) or long-form text (human paste)
             await locator.fill(value, timeout=5000)
             via = "tier1_locator_fill"
-        final = await locator.input_value(timeout=2000)
+        final = await _read_field_value(selector)
         # Verify value actually landed (focus traps can silently clear it)
-        if value == "" or final == value or (len(value) >= 5 and final.startswith(value[:5])):
+        if _field_matches(final, value, contenteditable):
             if not commit:
-                return {"filled": True, "final_value": final, "via": via, "persisted": _value_persisted(final, value)}
+                return {"filled": True, "final_value": final, "via": via,
+                        "persisted": _value_persisted(_norm_ws(final) if contenteditable else final,
+                                                      _norm_ws(value) if contenteditable else value)}
             cv = await _commit_and_verify(selector, value)
             if cv["persisted"]:
                 return {"filled": True, "final_value": cv["final_value"], "via": via,
@@ -2355,9 +2472,25 @@ async def fill_field(selector: str, value: str, use_autocomplete: bool = False, 
     except Exception as e1:
         tier1_err = str(e1)[:200]
 
+    # fix-24 idempotence guard: never let a later tier retype text that is already there.
+    held = await _already_holds(selector, value, contenteditable)
+    if held == "present":
+        cur = await _read_field_value(selector)
+        return {"filled": True, "final_value": cur, "via": "tier1_already_present",
+                "persisted": True, "corrected": None, "note": f"tier1 reported: {tier1_err}"}
+    if held == "doubled":
+        cv = await _commit_and_verify(selector, value)
+        if cv["persisted"]:
+            return {"filled": True, "final_value": cv["final_value"], "via": "tier1_doubled_repaired",
+                    "persisted": True, "corrected": cv["corrected"] or "double_type"}
+
     # ---- Tier 2: JS-eval native-setter (React-aware) ----
     tier2_err = "not_attempted"
+    if contenteditable:
+        tier2_err = "not_applicable_contenteditable"
     try:
+        if contenteditable:
+            raise RuntimeError("skip")  # no native value setter on a contenteditable host
         await _page.evaluate(
             """([sel, val]) => {
                 const el = document.querySelector(sel);
@@ -2376,7 +2509,7 @@ async def fill_field(selector: str, value: str, use_autocomplete: bool = False, 
             }""",
             [selector, value],
         )
-        final = await _page.locator(selector).first.input_value(timeout=2000)
+        final = await _read_field_value(selector)
         # Short values (<5 chars): require exact match to avoid false positives
         if len(value) < 5:
             match = final == value
@@ -2394,7 +2527,21 @@ async def fill_field(selector: str, value: str, use_autocomplete: bool = False, 
         else:
             tier2_err = f"value_mismatch: expected '{value[:40]}' got '{final[:40]}'"
     except Exception as e2:
-        tier2_err = str(e2)[:200]
+        if not contenteditable:
+            tier2_err = str(e2)[:200]
+
+    # fix-24 idempotence guard again before the keyboard tier (the one that re-types).
+    held = await _already_holds(selector, value, contenteditable)
+    if held == "present":
+        cur = await _read_field_value(selector)
+        return {"filled": True, "final_value": cur, "via": "tier2_already_present",
+                "persisted": True, "corrected": None,
+                "note": f"tier1: {tier1_err} | tier2: {tier2_err}"}
+    if held == "doubled":
+        cv = await _commit_and_verify(selector, value)
+        if cv["persisted"]:
+            return {"filled": True, "final_value": cv["final_value"], "via": "tier2_doubled_repaired",
+                    "persisted": True, "corrected": cv["corrected"] or "double_type"}
 
     # ---- Tier 3: click-via-JS + keyboard.type with Shift+Enter for newlines ----
     tier3_err = "not_attempted"
@@ -2404,13 +2551,20 @@ async def fill_field(selector: str, value: str, use_autocomplete: bool = False, 
             selector,
         )
         await asyncio.sleep(0.3)
+        if contenteditable:
+            # A contenteditable may still hold a partial/failed earlier write; start clean
+            # so this tier can never append a second copy.
+            await _page.keyboard.press("Control+A")
+            await _page.keyboard.press("Delete")
+            await asyncio.sleep(0.2)
         # Human cadence (Gaussian per-key + thinking pauses + Shift+Enter for
         # newlines) into the JS-focused field — replaces the old uniform delay=10.
         await human_keyboard_type(_page, value)
-        final = await _page.locator(selector).first.input_value(timeout=2000)
+        final = await _read_field_value(selector)
         if not commit:
             return {"filled": True, "final_value": final, "via": "tier3_keyboard_type",
-                    "persisted": _value_persisted(final, value)}
+                    "persisted": _value_persisted(_norm_ws(final) if contenteditable else final,
+                                                  _norm_ws(value) if contenteditable else value)}
         # Last tier — commit + verify, but return whatever we got with an honest
         # persisted flag (caller climbs the Arsenal ladder only if persisted:false).
         cv = await _commit_and_verify(selector, value)
