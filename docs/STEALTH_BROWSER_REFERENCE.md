@@ -9,7 +9,7 @@
 ## 1. What it is
 
 An **MCP (stdio) server** that drives **Patchright** (a hardened Playwright fork) running **real
-Google Chrome** with a full anti-detection stack. Claude = brain; this = body. **67 tools** in the
+Google Chrome** with a full anti-detection stack. Claude = brain; this = body. **72 tools** in the
 packaged server (`web-agent/mcp_server/`). ~5,600 lines.
 
 This package is a portable, self-contained fork of a larger internal engine. That larger engine
@@ -77,15 +77,16 @@ docs/                            Reference docs (this file, field notes, spec do
 
 ---
 
-## 4. The 67 tools (grouped)
-- **Navigation:** `stealth_navigate` · `go_back` · `list_tabs` · `switch_to_tab` · `close_tab` · `close_browser` · `restart_browser` · `wait_for_stability`
+## 4. The 72 tools (grouped)
+- **Navigation:** `stealth_navigate` · `organic_navigate` · `go_back` · `list_tabs` · `switch_to_tab` · `close_tab` · `close_browser` · `restart_browser` · `reconnect_browser` · `wait_for_stability`
 - **Perception (visionless):** `snapshot_page` · `scrape_page_text` · `take_screenshot` · `inspect_dom` · `get_iframe_content`
 - **Forms:** `fill_field` · `fill_standard_fields` · `fill_quick_answers` · `fill_custom_answer` · `get_custom_questions` · `select_option` · `pick_from_dropdown` · `pick_and_refill_cascade` · `click_element` · `find_and_click_apply` · `scroll_page` · `scroll_in_region`
 - **Iframe family:** `click_in_iframe` · `fill_in_iframe` · `select_option_in_iframe` · `press_key_in_iframe` · `scroll_in_iframe` · `mouse_in_iframe` · `drag_in_iframe` · `upload_file_in_iframe`
 - **Uploads:** `upload_file` · `upload_file_smart` · `upload_file_drag_drop` · `upload_file_os_dialog` · `upload_file_via_xhr`
-- **Profiles:** `list_profiles` · `attach_profile` · `save_profile` · `set_default_profile` · `attach_pid`
+- **Profiles/sessions:** `list_profiles` · `attach_profile` · `save_profile` · `set_default_profile` · `attach_pid` · `switch_session`
+- **Login walls:** `resolve_security_wall_login` (Google "browser may not be secure": plain un-automated Chrome handoff on the same profile; the human signs in)
 - **Chrome dialogs:** `chrome_dialogs` · `chrome_dialog_click` (relay + click for browser-chrome-level dialogs, e.g. managed-account notices, that the DOM/CDP layer can't see directly)
-- **Low-level:** `browser_evaluate` · `dispatch_event` · `enable_user_interaction` · `cookie_export` · `cookie_import` · `network_log_start` · `network_log_drain`
+- **Low-level:** `browser_evaluate` · `dispatch_event` · `enable_user_interaction` · `cookie_export` · `cookie_import` · `clear_cookies` · `show_file_preview` · `network_log_start` · `network_log_drain`
 - **CAPTCHA:** `solve_captcha`
 - **Downloads:** `list_downloads`
 - **Arsenal:** `query_arsenal` · `append_arsenal` · `record_arsenal_attempt`
@@ -160,8 +161,9 @@ stealth browser. Code in `web-agent/mcp_server/stealth_browser.py` (`_setup_cdp_
   under `web-agent/.session_cache/profiles/<name>/` for keeping separate logins (e.g. different
   accounts/domains) fully isolated from each other — see the profile tools in §4.
 - This package **pins** a single profile via `STEALTH_PROFILE_DIR` rather than rotating through a
-  pool. A 5-slot rotating-pool mode exists in the underlying engine for higher-volume use, but is
-  not the configuration shipped here.
+  pool. Unset it to use the leased pool (warmth-ranked slots, cross-process `.ej_lease` markers,
+  fail-closed SingletonLock handling: only a provably-dead lock is reclaimed, an unparseable one is
+  never seized) — `switch_session` moves between slots.
 - **Orphan reaper** (`restart_browser` → `_check_orphan_mcps`): reaps a stale server process only
   if its parent is dead AND it owns no open browser. This package's reaper is **scoped to its own
   `_MCP_DIR`**, so it can never kill a browser belonging to a different package or session running
@@ -184,7 +186,9 @@ sibling job-application fork — are **not used in this package**; everything he
 `ENABLE_WEB_BLUETOOTH`, `PROXY_URL` / `SCRAPING_PROXY_URL`, `PLAYWRIGHT_MAX_CONCURRENT`,
 `IS_DOCKER` / `RAILWAY_ENVIRONMENT` (container detection), `STEALTH_DEBUG_PORT`,
 `STEALTH_BLOCK_CHROME_SIGNIN`, `STEALTH_AUTO_PROFILE_DIRECTORY`, `STEALTH_PROFILE_COOKIE_JSON`
-(named-profile management flags — see the profile tools in §4).
+(named-profile management flags — see the profile tools in §4), `STEALTH_ORGANIC_NAV`,
+`STEALTH_TIMEZONE_ID`, `STEALTH_POOL_PER_WORKSPACE`, `STEALTH_CHROME_PATH`,
+`STEALTH_ACCEPT_BUNDLED_CHROMIUM`, `POTATO_BROWSER`, `ENTERJOBS_WARM_PREFLIGHT` (see README).
 
 ---
 

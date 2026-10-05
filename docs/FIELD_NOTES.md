@@ -213,3 +213,177 @@ broader version of the same query (three to five core concept words) can return 
 the search interface's own filters (peer-reviewed / date range / source type / full-text-available)
 rather than by piling more words into the query box. If a search returns zero or very few results,
 the fix is almost always to **drop words** (broaden), not add more.
+
+---
+
+## Field notes synced from the in-house stack (2026-10)
+
+### Anti-detection: blend in, don't go invisible
+
+The goal is to be indistinguishable from a real person doing normal browsing — not maximally
+masked. Scrubbing every signal is itself an anomaly: genuine human browsers have entropy, history,
+quirks, a real fingerprint. Mask only the specific tells that separate automation from a human
+(driver/automation artifacts, missing organic-arrival context, suspiciously uniform timing) and
+otherwise prefer authentic state (a real persistent profile, real cookies from real use, a real
+hardware fingerprint) over synthetic "clean" scrubbing. Don't try to make two different automated
+browsers/machines emit identical fingerprints to each other — match what a real browser emits on
+each platform instead; parity should be with real humans, not with your other instances.
+
+### Google-style "this browser may not be secure" sign-in wall
+
+This wall can be triggered by the live automation driver being actively attached while a human
+types their password, even on an otherwise completely normal, real browser profile — it is not
+primarily about launch flags or which binary is used. The resolve-and-retry shape that works:
+release the automation lock on the profile, spawn a plain, un-instrumented browser on that exact
+same profile directory, let the human sign in by hand in that un-driven window, then reattach the
+automation driver and reuse the session it produced rather than re-driving the login
+(`resolve_security_wall_login` implements this handoff). Two gotchas on the handoff itself:
+- If the handoff browser encrypts the new login cookies with a different keychain/credential-store
+  mode than the automated driver normally uses to reopen that profile, the driver won't be able to
+  decrypt them and will silently purge them on reopen — launch the handoff browser with the exact
+  same cookie-store flags the driver uses.
+- If you wait on the handoff browser's process to exit (e.g. after the human closes it) by polling
+  "is this PID still alive," a zombie/defunct process can still answer "alive," hanging the wait
+  forever. Reap via the process handle's own wait/poll call, not a bare PID-liveness check.
+
+### Stale session-lease markers look like "logged out" but aren't
+
+A profile-pool setup that marks each profile directory as "in use" via an on-disk lease file
+(keyed by the PID of the server that claimed it) can go stale: if that owning server process was
+orphaned (left running after its parent session ended) without ever releasing the lease, the lease
+file still names a PID — and if something else happens to reuse that PID, naive liveness checks can
+even read it as "still alive." The pool then skips the rich, cookie-full profile as unavailable and
+falls back to an emptier one, which looks exactly like lost cookies even though nothing was lost.
+Diagnose by checking which profile directory a live browser process is actually using versus which
+profile each lease file claims, and whether the PID in a given lease is a real, currently-running
+process. A stale lease is fixed by clearing it and relaunching onto the correct profile — `.ej_lease`
+is the marker file to look for, and `clear_cookies` / `switch_session` / a lightweight
+`reconnect_browser` are the right tools, in that order of how disruptive they are. Note: a
+"switch active session/profile" call can report success while an underlying selection layer
+silently overrides the choice and launches a different profile anyway — verify which profile is
+actually live afterward rather than trusting the call's return value.
+
+### Cookie-export tooling can leak live session values
+
+A cookie-export tool may return every cookie's actual VALUE in its result — not just metadata —
+so calling it unfiltered dumps live session tokens (email, other logged-in services) straight into
+the visible output/transcript. If the tool accepts a filter (e.g. by domain), pass a filter that
+matches nothing to get the on-disk snapshot side effect without any values coming back in the
+result. Always restrict the resulting snapshot file to owner-only permissions after writing it, and
+again after any later rewrite of the same file. Treat such a JSON snapshot as a convenience copy,
+not the authoritative backup — a snapshot has been observed holding only a fraction of the cookies
+the browser's own on-disk cookie store had; for anything that must be preserved reliably, back up
+the browser's real (encrypted) cookie database file instead.
+
+### Fingerprint-patch scripts injected at page-init time don't reach the real page
+
+If the automation layer supports an "init script" mechanism for overriding `window`/`navigator`
+properties before page scripts run, treat it as unreliable for stealth purposes: such overrides can
+be silently neutralized by an isolated execution context and never actually reach the page's main
+world, even though nothing errors and the call appears to succeed. The only mechanism that reliably
+reaches the main world is evaluating JS directly against the live page after each navigation — but
+doing that to fake a property creates a real, non-native getter, which is itself a detectable "lie"
+to fingerprint/lie-detector scripts. For a minor/cosmetic fingerprint tell, it is often a better
+trade to leave the native value alone than to fake it.
+
+### A silent fallback to a bundled/test browser build defeats stealth entirely
+
+If browser-launch code requests a specific real, installed browser (e.g. by channel/name) and that
+resolution can fail, check whether the failure path silently falls back to a bundled or "for
+testing" browser binary with only a quiet log line to mark it. A test/bundled build is exactly what
+detection walls are built to catch, and this single silent fallback can outweigh every other
+stealth measure combined. Make any such fallback loud and visible (not log-only), and prefer
+pinning the real browser's actual installed executable path directly over relying on channel-name
+resolution that can miss silently on an unfamiliar machine.
+
+### Don't mute audio output on an automation browser used for live calls
+
+If the same automated browser might ever be used for a live video/voice call (an interview, a
+meeting) and not only for scraping/form-filling, never disable audio output on it — a flag meant to
+quiet background noise during unattended runs also silences the human's ability to hear a live
+call. Muting audio has no stealth benefit (a real browser isn't muted by default), so there's no
+tradeoff in simply leaving it enabled.
+
+### Getting a real (non-fake) camera device to appear
+
+Three separate things are all required, and missing any one of them silently denies the camera
+rather than erroring clearly: (1) launch the real, officially signed browser build rather than an
+unsigned/bundled one — OS-level privacy controls on some platforms silently deny camera access to
+unsigned binaries even when the page-level permission is granted; (2) auto-grant the camera/
+microphone context permissions at the automation-context level so the page's own permission prompt
+never has to be clicked through; (3) a one-time OS-level privacy grant for that specific browser
+app, done once in the OS settings, persists across future launches. Camera devices generally also
+only enumerate in headed (visible-window) mode — headless launches won't surface a hardware camera
+at all. Separately: configure downloads to land in a real, persistent folder rather than an
+automation framework's default temp directory, which gets wiped when the browser context closes —
+otherwise a "downloaded" file silently disappears.
+
+### Don't run the automated browser as a long-lived background daemon
+
+Keep the automated browser ephemeral — one process per task/run — rather than a persistent daemon
+that stays alive independent of the controlling app. A daemon that outlives its parent can leave an
+orphaned browser process holding file locks (especially on Windows), which then blocks the
+controlling app from being updated or reinstalled, and risks a startup collision the next time a
+browser tries to launch on the same profile. Preserve login continuity across runs through the
+profile directory and a cookie snapshot/export, not through a process that's kept running forever.
+
+### A frozen/packaged process spawning its own executable as a subprocess can hang
+
+If your own process has been bundled into a single packaged executable (e.g. via a Python freezer)
+and it needs to spawn a helper subprocess — including spawning another copy of itself — the child
+can inherit the packaging bootloader's environment variables and any inherited stdio pipe handles,
+and hang indefinitely at startup, especially on Windows, even though the exact same command run from
+an ordinary (non-frozen) process finishes in a couple of seconds. Before spawning such a subprocess,
+strip the bootloader-specific environment variables, set any "reset environment" flag the freezer
+tool provides, detach stdin, and send stdout/stderr to real files rather than pipes; add a timeout
+with a tree-kill (not just killing the direct child) so a wedged subprocess can't hang the whole
+run. Where the work is pure first-party code, prefer running it in-process over spawning a
+subprocess at all.
+
+### A text-fill tool may append instead of replace
+
+Don't assume a "fill this field" tool clears the field's existing content first — some only type
+new text into whatever is already there, which doubles up content when you retry a fill after a
+failed submit (or re-fill a field for any other reason). Before refilling a field that might already
+hold a value, explicitly clear it first (select-all + delete, or set the value empty) rather than
+typing directly into it again.
+
+### A dropdown "autocomplete" fill can silently fail to commit a selection
+
+Typing into a custom dropdown/combobox and trusting the widget's own suggestion list to auto-select
+an option is unreliable: the call can report success while the underlying field value stays empty,
+which only surfaces later as a "this field is required" error on submit. Don't trust a boolean
+success flag from this kind of fill — check the actual resulting value or the widget's visible
+selected-option display. If it's empty, explicitly click the matching option in the opened list
+instead of relying on autocomplete to commit it for you.
+
+### Mouse and scroll motion must stay human-irregular
+
+Synthetic mouse movement that moves in smooth, direct, constant-speed paths (e.g. a bare straight-
+line or simple-curve move-to-target) reads as mechanical and gets flagged. Real human motion
+wanders toward a wrong spot sometimes, orbits near the target before clicking, overshoots and
+corrects back, pauses mid-movement, and varies speed (fast flicks, slow crawls, micro-stalls) —
+model movement on that, not a clean geometric curve. The same applies to scrolling: once a scroll
+behavior has been confirmed to look human by direct observation, trust it as-is rather than trying
+to "improve" it with extra synthetic jitter or a direct scroll-position jump — those are more likely
+to introduce a tell than remove one.
+
+### Don't close the browser between sequential tasks in one session
+
+If a session is working through multiple sequential tasks against the same kinds of sites (e.g.
+several similar form submissions in a row), don't close the browser after finishing one just because
+that one is done — closing it resets cookies/fingerprint state and forces a fresh login on every
+site for the next task. Leave the session open and ready for the next task; only close it when
+explicitly told the whole session is finished.
+
+### A hard-kill-and-respawn lifecycle between steps can race a cookie flush
+
+If a longer task is implemented as a loop that kills and fully respawns the browser process between
+each step/round, a hard kill (rather than a graceful close) can race an in-flight cookie write — a
+session cookie that was just set moments earlier (e.g. finishing a login right before the step
+ended) may not have flushed to the on-disk cookie store yet, so the respawned browser comes up
+looking logged out even though nothing was actually lost, just mistimed. Prefer keeping one browser
+alive across the steps of a single task (clearing only higher-level conversational state between
+steps) over a hard kill-and-respawn each step; if the process must be killed, do a graceful
+close/flush first. At the end of each step, close out any extra tabs so the browser is in a known,
+predictable state for the next step.

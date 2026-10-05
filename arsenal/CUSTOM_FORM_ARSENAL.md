@@ -1036,6 +1036,8 @@ Reached from a company careers page "Current Openings" link (e.g. `{company-doma
 
 **Durable rule:** ADP WorkforceNow recruitment = email/SMS-OTP guest gate. Treat it like a verification wall: only attempt when an email inbox is confirmed logged-in at pre-flight; otherwise it's a guaranteed mid-apply block. The `sdf-button` host-`.click()` rule and the phone native-set + real-blur rule are reusable across any ADP SDF/web-component form.
 
+**Refinement (verified on a live form, round 8):** "email tab logged-out" ≠ "email SESSION logged-out". If the browser's Gmail SESSION is logged in (warm_state `gmail:logged_in`) but there's simply NO open Gmail tab, the OTP is STILL readable — mid-apply, `browser_evaluate("() => { window.open('https://mail.google.com/mail/u/0/#search/from%3Aadp+newer_than%3A1d','_blank'); return true; }")` opens a NEW logged-in tab (the session cookie carries), `list_tabs()` → `switch_to_tab(<new idx>)` → read the code from `tr.zA .y2` snippet ("Verification code NNNNNN"), `switch_to_tab` back to the ADP tab, fill `#oneTimePassWord`. This is NOT the forbidden inbox-LOGIN path (no credentials typed) — it's opening a tab on an already-authenticated session. Only a genuinely logged-OUT provider session is the block. Also this run: the OTP `Verify` (`recruitment_login_verifyOTP`) and `submitApplication` are `sdf-button`s that need the shadow-deep-walk click (find the element by id across all shadowRoots, dispatch pointer sequence on its inner `button` + host `.click()`) — the `[id="..."]` attribute selector alone still 404s in click_element for these two. And the Self-Attest step has a REQUIRED `input#electronicSignature` "type your full name" field SEPARATE from the "agree to sign electronically" VDL checkbox — fill both or submit silently no-ops with "Self Attestation is required."
+
 ### ADP WorkforceNow `mascsr` — FULL post-OTP application (verified on a live form)
 
 Extends the OTP section above. After `#oneTimePassWord` + Verify (`click_element('[id="recruitment_login_verifyOTP"]')` — note `sdf-button#id` selector FAILS with "zero elements"; use the `[id="..."]` attribute form for EVERY sdf-button here), the URL flips to `OTP_login=true` and you land on the multi-step app: **Personal Information → Resume → Questions → Voluntary Self-ID → Review → Self-Attest & Submit.** Footer Next = `[id="ja_sv_cw_next_footer_btn"]`. ALL the per-widget traps that burned ~150 calls:
@@ -1051,3 +1053,135 @@ Extends the OTP section above. After `#oneTimePassWord` + Verify (`click_element
 - **Self-Attest & Submit:** check the attestation VDL checkbox (same reposition recipe), fill `#electronicSignature` with the full legal name, `click_element('[id="submitApplication"]')`. SUCCESS = "Thank You! We have received your application." + "Application Submitted!" (new success phrases vs the pre-submit baseline).
 
 **Recruiter note (Google-Workspace domain wall):** `{company-domain}` is Google Workspace (`email_discovery.py provider` → `google`) → GetCredentialType N/A + SMTP useless → a pattern-guessed `{first-initial}{last}@{company-domain}` can't clear the 0.70 auto-send gate. The hiring manager IS named in the JD ("Reports To: <Title>") → org-map subagent found the exact person ({HIRING_MANAGER_NAME}, <their field> Supervisor). EMAIL-FAIL→LINKEDIN default, BUT: free "Message" to a 3rd-degree = InMail/Premium-gated AND the candidate's **free custom-connection-note quota can be EXHAUSTED** (Premium upsell on "Add a note"). Fallback chain when ALL of email+InMail+note are walled: send a **bare connection request** ("Send without a note", free) to the hiring manager — the LinkedIn invite modal is in `div#interop-outlet` shadow DOM, click via `click_element('button[aria-label="Send without a note"]')` (Playwright pierces it) — and CACHE the gated reachout (lint-clean + email-critic pass) in the follow_up row for manual send once they accept (1st-degree messaging is then free). A bare invite to the exact hiring manager right after applying is a legit low-cost touch; ROUND_COMPLETE holds on applied+recorded+invite-sent+note-cached.
+
+## Monster Solutions / hrdepartment.com ATS (`*.mua.hrdepartment.com`) — verified on a live form
+
+Reached from a company careers page (`careers.<co>.com/job/<id>` → "Apply") opening a new tab to `<co>careers.mua.hrdepartment.com/hr/ats/JobSeeker/applyTo/<reqid>` (title "Monster Solutions Log in"). **Registration-gated (credential-vault carve-out; NOT a human wall).** Cookie banner (`div.alert` "Accept") can cover the careers-page Apply button — accept it first.
+
+**Account create** (`JobSeeker/createAccount`): "Create new account" → email+password form (no OAuth). Required: username, first/last, password+confirm, referral source, email+confirm. Country defaults to value="1" = "United States of America" (already correct).
+- ☠️ **Legacy jsValidation selects don't clear "required" on programmatic set.** After `select_option` (or JS `.value=`), if a "This field is required." error persists on the select (Referral Source is the classic), dispatch `input`+`change`+`blur`+`keyup` on it via `browser_evaluate` to clear the validator, THEN submit.
+- ☠️ **reCAPTCHA v2 checkbox**: `solve_captcha` cascade FAILS (mislabels hcaptcha). WIN = `click_in_iframe('iframe[src*="recaptcha/api2/anchor"]', '#recaptcha-anchor')` → stealth browser auto-passes (token → ~2100 chars in `#g-recaptcha-response`). Submit within ~2 min.
+- ☠️ **Password fields wipe on every failed-submit re-render** → re-fill before each resubmit.
+
+**6-step wizard** (`Wizard/index/ApplyProcess_*`): Résumé Profile → Screening → Cover Letters → Attachments → Diversity → Preview. Advance=`button#field_next_button`; optional-step skip=`button#field_skip_step`; final submit=`button#field_finish_button`.
+- **Résumé upload** = click `#uploadResumeButton` → `.modal` hosts `iframe[src*="/hr/ats/Resumes/"]` with `input#field_resume`. `upload_file_in_iframe` the file, then click the MODAL footer **`button#btnSaveGridAction` ("Save Changes")** (the iframe form has NO internal submit button). ☠️ **DOCX rejected "Invalid file type" despite .docx being listed valid — use the text-based PDF** (uploaded clean). Modal auto-closes on success; the main-form "Résumé required" clears.
+- **Résumé parse re-splits two-word surnames** (e.g. First=`<First>`/Last=`"<Surname1> <Surname2>"` → Middle=`<Surname1>`/Last=`<Surname2>`); audit + fix the name in Step-1.
+- **Other Info** required: Work Permit/Visa select ("I'm authorized to work for any employer" for a citizen), sponsorship (No), Date Available (`type=date`, YYYY-MM-DD), "How did you hear" (LinkedIn) — all the jsValidation-select gotcha above.
+- **Screening** = ITAR Yes/No radio (`input#field_question_answer_<qid>_<optid>`); US citizen → Yes.
+- **Cover letter** (optional): file upload OR Name (`#field_ats_resume_cover_name`) + CKEditor Contents (`#field_ats_resume_cover_text`). Text route: set the textarea `.value` AND the CKEditor iframe body (`iframe[title*="field_ats_resume_cover_text"]` → `contentDocument.body.innerHTML` = `<p>`-wrapped paragraphs) so it syncs to the textarea on submit.
+- **Diversity** (required): 4 EEO selects (gender/race/veteran/disabled). Race dropdown is the combined ethnicity/race list — a Hispanic/Latino candidate picks "Hispanic or Latino" (not "White (not Hispanic or Latino)").
+- **SUCCESS** = URL → `/hr/ats/JobSeeker/applicationCompleted/<reqid>/0` + "Your résumé/CV has been forwarded to the recruiting team." Double-opt-in email is mentioned at account-create but does NOT block the apply (no email round-trip needed to finish).
+
+## SuccessFactors QuickApply (`*.p78quickapply.com`) — verified on a live form
+
+LinkedIn "Responses managed off LinkedIn" → `{company-domain}` (SuccessFactors) → "Apply now" opens a NEW tab to `<tenant>-production.p78quickapply.com/.../index.html?Reqid=<id>#/Attachment`. **Guest apply, NO login/account** (there's an "Already registered? Log In" but the QuickApply path skips it). 3 steps: Upload documents → Review data → Send application (`#/Completion`).
+
+**Uploads.** Hidden SAPUI5 FileUploader inputs (find via `inspect_dom("input[type=file]", pierce_shadow=true)`): first file → `#container-quickapplyUI---attachments--fileUploader-fu`; after first upload it re-renders and the ADD-MORE input becomes `#...--fileUploader2-fu` (upload the 2nd file there, not the first input which times out). Accepts pdf/doc/docx/txt/jpg/jpeg ≤10MB — upload résumé DOCX + cover-letter PDF. Set each doc TYPE via the visible segmented buttons `#__button{8=CoverLetter,9=CV/Resume,10=Other}-container-quickapplyUI---attachments--UploadAttachmentList-{rowIdx}` (row 0 = first upload). Two button-sets render per row; the VISIBLE set is button8/9/10 (button5/6/7 hidden). Verify `aria-pressed=true`. Next = `#container-quickapplyUI---attachments--btnNavToPersonalData`.
+
+**Review-data screen.** Résumé parse prefills First/Last/Email/Phone. Required text: Street `#...--inStreet-inner`, Zip `#...--inPlzDT-inner`, City `#...--inCityDT-inner` (fill_field tier1 works). Custom fields are `[id="__xmlview0--idCustomFieldsList-N-input-inner"]` (N: 0=State/Province[text], 6=Salary[text], 15=referral[text]) — fill_field with `[id="..."]` selector (the leading `__`/`--` needs the attribute-selector form, not `#`).
+
+**☠️ sap.m.Select dropdowns (`sapMSlt`, N = 1..14, ALL required incl. EEO).** Drive manually, NOT pick_from_dropdown (it latches onto STALE popovers via "already_open" and reads the wrong field's options). Recipe: `click_element([id="__xmlview0--idCustomFieldsList-N-input"])` to open, then `click_element([id$="idCustomFieldsList-N-input-M"])` where M = static option index. **The `[id$=...]` suffix selector is field-scoped → immune to stale-popover clutter.** Verify via `.sapMSltLabel`. ☠️ **Rapid re-clicking a Select root (toggling) CORRUPTS its picklist** (empties the item aggregation → picker opens blank) — open each ONCE only. Example option indices from one verified run: Race decline=3, Ethnicity Hispanic=0, Gender Male=2, Veteran "NOT a protected"=4, Disability "No"=0, HowHeard LinkedIn=3, Prev-applied No=0, Prev-worked No=0, Education "2-Year Associates"=1, Friends No=0, Emp-elig Yes=1, Drug-screen Yes=1, Visa-sponsor No=0.
+
+**☠️☠️ The Residence (Country) sap.m.ComboBox can load EMPTY ("No data") on first render** — typing/waiting/reopening will NOT populate it, and Submit then fails "Missing input. The field Residence (Country) is a required field." **FIX: full page reload** (`stealth_navigate` to the QuickApply base URL) re-fetches ALL picklists; country then loads (249 items). ⚠️ Guest draft does NOT survive a full reload → re-upload files + re-fill everything (fast, values known). ComboBox commit = OPEN via `#...--idSelCountry-arrow`, then `click_element(#__itemN)` on the actual "United States" item (~`__item251`) — typing text alone never sets the key. On the fresh load the picklists all work first try.
+
+**Finish.** "Consider my data" radio: `#container-quickapplyUI---personaldata--RB1-{1=worldwide,2=country,3=this-job}` (click the wrapper). Privacy checkbox (required): `#container-quickapplyUI---personaldata--idChkDataPrivacyStatement-CB`. Submit = `#container-quickapplyUI---personaldata--btnNavToCompletion`. SUCCESS = hash `#/Completion` + "Your application has been sent successfully!" + "What are the next steps?".
+
+**Two cross-cutting gotchas re-confirmed here:** (1) `wait_for_stability`'s snapshot polling DISMISSES open SAPUI5 pickers (and LinkedIn msg overlays) — read picker contents with an IMMEDIATE `browser_evaluate` right after the open-click, never after a stability wait. (2) `window.sap` is unreachable from `browser_evaluate` (Patchright main-world isolation) → no UI5 control API, DOM-drive only.
+
+**LinkedIn open-profile free DM (used for the follow-up here).** A 3rd+ profile showing a "Message" action = OPEN PROFILE → free message (no InMail credit). The Message `<a>` href is `/messaging/compose/?profileUrn=...&recipient=...` — `stealth_navigate` straight to it to open the full composer. ☠️ The message box is a `div.msg-form__contenteditable` (NOT an input) → fill_field fails; focus it then `document.execCommand('insertText', false, msg)`. ☠️ click+fill attempts COMPOUND (got 3 copies) → clear with `execCommand('selectAll')`+`execCommand('delete')`, insert once, verify one copy. Send = `.msg-form__send-btn` (type=submit); success = box clears + message appears in thread.
+
+**Recruiter email note:** the `.us` TLD of `{company-domain}` was M365 **CATCH-ALL** (bogus GetCredentialType=EXISTS → unverifiable, cap conf ~0.55); the `.com` TLD was non-catch-all but US staff weren't provisioned there. So the corp email couldn't clear the 0.70 send gate → use the free LinkedIn open-profile DM to the TA Partner instead.
+
+## SAP SuccessFactors (career*.successfactors.com / careers.<company>.com) — partial playbook (verified on a live form)
+
+LinkedIn "Responses managed off LinkedIn" → external `careers.<co>.com` → SF `career4.successfactors.com`. Entry: click job's "Apply now" (`button[aria-label="Apply now"]`) → dropdown → **"Apply Now" manual** (`a#applyOption-top-manual`); NEVER `a#applyOption-top-linkedin` (OAuth, forbidden).
+
+**Account-creation-as-apply (L9 carve-out):** SF apply requires an account. Sign-in page (`form#careerform`, `input#username`/`input#password`/`button "Sign In"`) has **"Create an account"** (`div.bottomLink a`). Register via `input#fbclc_userName`/`_emailConf`/`_pwd`/`_pwdConf`/`_fName`/`_lName`, `select#fbclc_country`, accept data-privacy (`a#dataPrivacyId` → modal → `button "Accept"`), `button#fbclc_createAccountButton`.
+  - ☠️ **SF password policy = 8–20 chars, ≥1 upper +1 lower, ≥1 digit/punct, no spaces/unicode.** The vault generator (`db.store.create_site_credential`) makes 24-char passwords with `%^*!` → SF rejects both (too long AND bad chars, error only says "Password"). FIX: `UPDATE site_credentials SET password=? WHERE domain=?` with a ≤20-char safe password (letters+digits+`@`/`#`), then refill (native-setter clear first — fill_field appends).
+  - After Create Account → **"Activation Email Sent"**. Fetch activation link from the user's Gmail (search `from:(successfactors OR <co>) activate newer_than:1h`, open row via JS `tr.zA` click, read `a[href*=successfactors][href*=EMAIL_VERIFICATION]`). Navigate it → "Your account has been verified. Continue to Apply" → then SIGN IN with the just-created vault creds (own-account, part of the flow — not a forbidden existing-account login).
+
+**Documents (the SF upload wall — SOLVED):** `input[type=file]` does NOT exist until you open the attach dialog. Widget = `div[id="<N>:_attach"]` (label "Upload a Resume") + a `+` icon `<N>:_attachIcon`. `upload_file_smart` tier4 (osascript) is BROKEN; `upload_file_os_dialog` drives a native picker that SF's dialog doesn't actually use. **WORKING LADDER:** (1) trusted `click_element('[id="<N>:_attachIcon"]')` → SF injects a **visible** file input `<M>:_file` + "Upload from Device"; (2) `upload_file(selector='[id="<M>:_file"]', file_path=<DOCX>)`; (3) dispatch `change`+`input` on it; (4) click the dialog's **Save** button `[id="<K>:_saveBtn"]` (this also draft-saves the whole app). Verify: widget text → "File is uploaded successfully … Download document <name>". Cover letter = second widget (`<N2>:_attachIcon` → `<M2>:_file` → PDF → Save). **Use CLEAN filenames** — strip `&`/`;`/other path-hostile characters out of the employer name before using it in an uploaded filename (those characters in a path bite). SF auto-parses the uploaded resume into Name/Company/Title + **Work-Experience & Education entries** (dates/type blank).
+
+**SF comboboxes (`<N>:_input`, role=combobox, `rcmPaginatedSelectInput`):** type filter value → options render as `[id="<N+1>:itemK"]` → **trusted `click_element` on the option** (JS `.click()` does NOT commit; leaves `aria-invalid=true`). Batch many via one async `browser_evaluate` that types + waits 700ms + clicks the `(num+1):itemK` match — but any field where the option list didn't render (nOpts:0) shows a value yet stays UNcommitted → SF submit says "X is required"; re-do those with the type→trusted-click path (confirm `aria-invalid` flips to false). Repeat-entry rows delete via inner `div[role=button][title="Delete Row"]` (tag its id, trusted click; the outer `<N>:_deleteIcon` div does nothing).
+
+**☠️ UNSOLVED WALL — SF UI5 date-picker web components (`<N>:_datepicker` → `<ui5-date-picker-xweb-calendar-widget format-pattern="MM/dd/yyyy">`).** Work-Experience From/End, Education "Date Acquired", and a "Today's Date" are these, SEPARATE from the Year/Month combos, and all `required`. Every programmatic commit FAILED: setting outer `.value` → `value-state="Negative"` (invalid); setting the nested-shadow `input#inner` value + synthetic input/change/keydown → stays Negative; `fill_field` on a uniquely-re-id'd inner input persists text but the component model never absorbs it and **blur wipes it**; real tier3 keystrokes into `input#inner` DID register but hit Playwright `.first` only AND an Enter key triggered a **full-form re-render that wiped all un-draft-saved fields** (happened twice — never dispatch Enter in an SF input). The calendar popover + day cells live deeper in shadow (needs trusted day-cell clicks + month-nav ×7 fields). Net: SF applications with UI5 date pickers are NOT autonomously completable with current tools → the account + uploaded docs persist as a server draft; hand to the user to finish the dates. If you crack the day-cell trusted-click path, update this ladder.
+
+---
+
+## LinkedIn single-page Easy Apply — resume upload via OS dialog (verified on a live form)
+
+Some LinkedIn Easy Apply forms render as a SINGLE page (footer = "Submit application", not "Next"): contact (prefilled) + a saved-resume radio list + an "Upload resume" button + a "Follow <company>" checkbox. On this variant there is **NO `input[type=file]` in the DOM at all** (not even in shadow roots) until the "Upload resume" button is clicked — the button spawns a **native OS file picker**. Consequences:
+- `upload_file(path)` (adapter, no selector) reports `uploaded:true` but attaches NOTHING to this modal (it targets a stale/absent input). Verify after: `browser_evaluate` grep the dialog innerText for your filename; if absent, it didn't land.
+- `upload_file_smart(trigger_selector=...)` Tier 4 currently throws `'FunctionTool' object is not callable` (internal bug) — do not rely on it.
+
+**Working ladder (3 calls):**
+1. `browser_evaluate`: tag the button → `Array.from(document.querySelectorAll('button')).find(b=>/upload resume/i.test(b.innerText)).setAttribute('data-ej-upload','1')`
+2. `click_element(selector='button[data-ej-upload="1"]')` — a TRUSTED click carries user-activation so the native picker actually opens (a synthetic JS `.click()` may not).
+3. `upload_file_os_dialog(file_path=<abs docx/pdf>, wait_for_dialog_ms=2000)` — drives the macOS picker (Cmd+Shift+G → path → Enter → Enter). Returns `{success:true}`.
+Then verify: `browser_evaluate` → dialog innerText now shows your filename FIRST in the resume list + the checked radio maps to it. Default selection before upload is the FIRST saved resume (e.g. an unrelated prior-round file) — so you MUST replace it, or you'll submit the wrong resume.
+
+Other notes on this variant: the "Follow <company>" checkbox is auto-checked and resists both JS `.click()` and a trusted label-click (stubborn LinkedIn widget) — it's harmless (page-follow only), don't burn calls on it. No screening-question step existed here; "profile missing required qualifications" was LinkedIn's beta matcher, not a form gate. Success = "application submitted" text + the Easy Apply dialog closes.
+---
+
+## Ladder I — Organic Navigation (anti-detection referrer chain) — added 2026-07-06
+
+**When to use:** any time the loop is navigating to a NEW destination for the first
+time in a session. `stealth_navigate` / `_do_navigate_session` produce
+`Sec-Fetch-Site:none` + no Referer (same as a typed address-bar URL — correct at the
+HTTP wire level, but missing the organic referrer chain a real user would have from a
+Google/Bing search click). `organic_navigate` closes that gap.
+
+**Honest anti-detection limit:** address-bar typing is CDP-architecturally impossible.
+CDP/Playwright targets the page renderer process, not the browser chrome/omnibox. No
+API in Playwright, Patchright, or any CDP driver can type into the address bar and
+press Enter. `page.goto()` is the correct programmatic mechanism and is wire-equivalent
+to an address-bar entry (Sec-Fetch-Site:none, no Referer). `organic_navigate` does NOT
+simulate address-bar typing — it simulates **organic search arrival**, which is the
+humanly common path and produces the referrer chain that bot-scoring systems look for.
+
+**Rung 1 (preferred — genuine click-through):**
+```
+await organic_navigate(url=target_url, via="google")
+# → navigates to google.com, searches hostname, clicks matching result link
+# → produces Referer:https://www.google.com/... + Sec-Fetch-Site:cross-site in the
+#   request headers reaching the destination — the same as a real user's browser
+# Returns: {organic: true, fallback: false}
+```
+
+**Rung 2 (automatic fallback — weaker):**
+Fires automatically when no matching result link is found in the Google/Bing results
+page, or when the click succeeds but the page doesn't navigate to the target domain.
+The fallback calls `page.goto(url, referer=engine_home)` — this injects a Referer
+header manually but does NOT produce `Sec-Fetch-Site:cross-site` (that transport-level
+header cannot be set via CDP). Weaker than a genuine click-through but better than a
+bare goto.
+```
+# Fallback fires automatically; observe in return dict:
+# {organic: false, fallback: true, fallback_reason: "<why>"}
+```
+
+**Rung 3 (last resort — keep goto for same-site continuation):**
+`stealth_navigate` / `_do_navigate_session` remain correct for:
+- Same-site continuation (navigating from page A to page B on the same domain)
+- Known-safe redirects where the referrer chain doesn't matter
+- Non-human-facing bot-exempt endpoints (APIs, sitemaps)
+
+**Tool signature:**
+```python
+organic_navigate(url: str, via: str = "google") -> dict
+# via: "google" (default) | "bing"
+# Returns: {url, title, page_type, input_count, button_count,
+#           via, organic: bool, fallback: bool, fallback_reason: str|null, error: str|null}
+```
+
+**Implementation note:** reuses `_do_navigate_session` (cookie injection, adapter wiring,
+snapshot persistence) + `_pa.snapshot` + `click_element` (human_click path for genuine
+click-initiated nav) + `random_delay` from `applicator.human_behavior`. All imports are
+function-local (frozen-safe). Defined in `mcp_server/stealth_browser.py` after
+`clear_cookies`. MCP schema change — requires Claude Code restart to expose the new tool.
+
+## Research/scraping rung: reading Reddit threads when every fetcher is blocked (verified 2026-09-30, deep-research subagent)
+Reddit blocked five rungs in one session: WebFetch ("unable to fetch"), old.reddit.com, firecrawl ("we do not support this site"), redlib/safereddit mirrors (Anubis / HTTP 429), and direct `curl` with a real browser User-Agent (403 on www and api hosts).
+**The rung that works:** `stealth_navigate` to ANY reddit.com page first, then `browser_evaluate` with a **same-origin, relative** fetch of the thread's JSON:
+`fetch("/r/<sub>/comments/<id>.json?limit=200&raw_json=1", {credentials: "include"})` → walk `[1].data.children` recursively, filter/truncate inside the JS so only the needed sentences return (keeps the transcript small) and read `created_utc` for exact dating.
+Gotcha: an absolute `https://www.reddit.com/...` URL inside `browser_evaluate` fails with `TypeError: Failed to fetch`; re-navigate to a reddit page and use the relative path. Search: `/search.json?q=<terms>&sort=new&t=year&raw_json=1` the same way. Cost to derive: ~6 calls.

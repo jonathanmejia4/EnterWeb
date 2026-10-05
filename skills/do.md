@@ -175,6 +175,20 @@ For each step, the rhythm is:
 7. Read content with `scrape_page_text(scope=..., max_chars=...)`; pierce shadow DOM / hidden
    inputs with `inspect_dom(pierce_shadow=True)` or a raw page-evaluate call when the snapshot
    can't reach something.
+8. Cross-site `stealth_navigate` arrives organically by default (a search-result click, so the
+   destination sees a normal cross-site Referer); same-site moves stay direct and any organic
+   failure falls back to a direct load. Use `organic_navigate(url, via="bing")` explicitly when you
+   want it, or set `STEALTH_ORGANIC_NAV=0` for intranet/unindexed hosts.
+9. **Google "This browser or app may not be secure" wall** (`snapshot_page` returns a
+   `security_wall`): this is not a login form you fill — call `resolve_security_wall_login()`. It
+   releases the profile, opens a PLAIN (un-automated) Chrome window on the same profile for the
+   USER to sign in, waits for them to close it, then relaunches the agent browser already signed
+   in. The never-sign-in rule still holds: the human types, you wait.
+10. Recovery ladder when the browser misbehaves: `restart_browser` (keeps URL/tabs/cookies) →
+   `reconnect_browser` (blunt respawn) → `attach_pid` (re-adopt a live Chrome whose driver wedged).
+   `switch_session(target)` moves to another saved pool slot/profile and refuses one that another
+   live instance holds; `clear_cookies(domains=[...])` drops a site's cookies AND its on-disk
+   snapshot so a restart can't resurrect them.
 
 ## Step 4 — Research mode (a primary use)
 
