@@ -25,7 +25,24 @@ import yaml
 logger = logging.getLogger(__name__)
 
 _JOB_SEARCH_DIR = Path(__file__).parent.parent
-PROFILE_PATH = _JOB_SEARCH_DIR / "profile_answers.yml"
+
+
+def _profile_answers_path() -> Path:
+    """profile_dir()/profile_answers.yml (repo in dev, app-data when packaged), repo fallback. The
+    bundle dir is read-only + has no profile_answers.yml, so reads/writes there silently kill the
+    'learn from your edits' loop on every install."""
+    try:
+        import sys as _s
+        _m = str(_JOB_SEARCH_DIR / "mcp_server")
+        if _m not in _s.path:
+            _s.path.insert(0, _m)
+        from app_paths import profile_path
+        return profile_path("profile_answers.yml")
+    except Exception:
+        return _JOB_SEARCH_DIR / "profile_answers.yml"
+
+
+PROFILE_PATH = _profile_answers_path()
 
 # Maps question text patterns to learned_answers keys
 QUESTION_TYPE_PATTERNS = {
@@ -85,10 +102,10 @@ def _update_learned_answers_section(file_path: Path, new_learned_answers: dict) 
     ).rstrip("\n")
 
     if not file_path.exists():
-        file_path.write_text(serialized + "\n")
+        file_path.write_text(serialized + "\n", encoding="utf-8")
         return
 
-    lines = file_path.read_text().splitlines(keepends=True)
+    lines = file_path.read_text(encoding="utf-8").splitlines(keepends=True)
 
     start_idx = None
     for i, line in enumerate(lines):
@@ -102,7 +119,7 @@ def _update_learned_answers_section(file_path: Path, new_learned_answers: dict) 
         existing = "".join(lines)
         if existing and not existing.endswith("\n"):
             existing += "\n"
-        file_path.write_text(existing + serialized + "\n")
+        file_path.write_text(existing + serialized + "\n", encoding="utf-8")
         return
 
     # Find end of block: next top-level key (non-indented, non-blank, non-comment),
@@ -118,7 +135,7 @@ def _update_learned_answers_section(file_path: Path, new_learned_answers: dict) 
             break
 
     new_lines = lines[:start_idx] + [serialized + "\n"] + lines[end_idx:]
-    file_path.write_text("".join(new_lines))
+    file_path.write_text("".join(new_lines), encoding="utf-8")
 
 
 def classify_question(question_text: str) -> Optional[str]:
@@ -154,7 +171,7 @@ def learn_from_edits(
         logger.warning("Profile not found at %s — cannot save learned answers", PROFILE_PATH)
         return []
 
-    with open(PROFILE_PATH) as f:
+    with open(PROFILE_PATH, encoding="utf-8") as f:
         profile = yaml.safe_load(f) or {}
 
     learned = profile.get("learned_answers", {})
@@ -236,7 +253,7 @@ def increment_usage(question_text: str) -> None:
     if not answer_key:
         return
 
-    with open(PROFILE_PATH) as f:
+    with open(PROFILE_PATH, encoding="utf-8") as f:
         profile = yaml.safe_load(f) or {}
 
     learned = profile.get("learned_answers", {})

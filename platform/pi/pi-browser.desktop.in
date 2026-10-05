@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Browser
+GenericName=Stealth Web Browser
+Comment=The stealth browser on its own profile - sign in here; the agent drives the same profile via the stealth-browser MCP
+Exec=@ENTERWEB@/platform/pi/bin/pi-browser @PROJECT@ %U
+Icon=web-browser
+Terminal=false
+Categories=Network;WebBrowser;
+Keywords=web;internet;browser;stealth;chrome;chromium;
+StartupWMClass=pi-browser
+StartupNotify=false

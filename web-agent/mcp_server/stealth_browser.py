@@ -12,11 +12,17 @@ Run: python3.11 mcp_server/stealth_browser.py
 """
 
 import asyncio
+import collections
+import gc
 import json
 import logging
 import os
 import sys
 import tempfile
+import threading
+import time
+import uuid
+import weakref
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -29,10 +35,17 @@ if str(_JOB_SEARCH_DIR) not in sys.path:
 # Prompt-injection detector source (SSOT, dual-mode: injected into the page here,
 # unit-tested directly under Node by tests/test_injection_scan_behavior.py).
 # Loaded once at import; tolerate absence so the server still boots if it's missing.
+# Frozen-aware: in a packaged build __file__ points inside the PYZ, so the .cjs
+# (bundled to mcp_server/) is resolved relative to sys._MEIPASS. In dev the base is
+# _JOB_SEARCH_DIR (the parent of mcp_server/) so both modes append "mcp_server/...".
 try:
-    _INJECTION_SCAN_JS = (_MCP_DIR / "injection_scan.cjs").read_text(encoding="utf-8")
-except OSError:
+    _INJECTION_SCAN_BASE = Path(getattr(sys, "_MEIPASS", _JOB_SEARCH_DIR))
+    _INJECTION_SCAN_JS = (_INJECTION_SCAN_BASE / "mcp_server" / "injection_scan.cjs").read_text(encoding="utf-8")
+except OSError as _e:
     _INJECTION_SCAN_JS = ""
+    logging.getLogger("stealth-browser").warning(
+        "injection_scan.cjs not found (%s) — prompt-injection guard DISABLED", _e
+    )
 
 # Load .env with fallback chain so the toolkit works in two layouts:
 #   1. Toolkit-root .env (e.g., enterjobs/.env) — preferred for standalone users
@@ -44,7 +57,7 @@ for _env_candidate in [
     _JOB_SEARCH_DIR.parent / "marketing-infrastructure" / ".env",
 ]:
     if _env_candidate.exists():
-        for _line in _env_candidate.read_text().splitlines():
+        for _line in _env_candidate.read_text(encoding="utf-8").splitlines():
             if "=" in _line and not _line.startswith("#"):
                 _key, _, _val = _line.partition("=")
                 os.environ.setdefault(_key.strip(), _val.strip().strip('"'))
@@ -58,10 +71,364 @@ logging.basicConfig(
 logger = logging.getLogger("stealth-browser")
 
 from fastmcp import FastMCP
+from fastmcp.server.middleware import Middleware, MiddlewareContext
 from mcp_server._measurement import measure_tool
 from mcp_server._security_middleware import BrowserIngressSecurityMiddleware
 
 mcp = FastMCP("stealth-browser")
+
+# ── W3P0: EventLedger foundation + SideEffectMiddleware (universal drain point) ──
+# ENV-GATE: mirrors _ORGANIC_NAV_DEFAULT / _REQUEST_BLOCKING patterns.
+# When unset (default OFF): middleware installs but on_call_tool short-circuits to
+# `return await call_next(context)` — every tool result is BYTE-IDENTICAL to today.
+# When set: drains ledger events, caps at <=6 (highest-signal first), merges
+# `side_effects` into tool result WITHOUT touching any existing key.
+# DRIVER-SIDE ONLY: no page-world injection, no add_init_script.
+_SIDE_EFFECTS_ON = os.getenv("ENTERJOBS_SIDE_EFFECTS", "").strip().lower() in (
+    "1", "true", "yes", "on"
+)
+
+# Priority order for the <=6 cap (highest signal first).
+_SE_PRIORITY = (
+    "occluded",
+    "field_reverted",
+    "no_request_fired",
+    "new_tab",
+    "dialog",
+    "download",
+)
+MAX_SIDE_EFFECTS = 6
+
+# W3P4: submit/click-shaped tools that are candidates for no_request_fired detection.
+# A tool is in this set when its primary purpose is to dispatch a user action that
+# SHOULD result in at least one network request (form submit, button click, ATS
+# multi-field save).  Read-only tools (snapshot, scrape, list_tabs, …) are NOT here
+# because they legitimately fire zero requests.
+_SUBMIT_CLICK_TOOLS: frozenset = frozenset({
+    "click_element",
+    "fill_quick_answers",
+    "find_and_click_apply",
+    "fill_standard_fields",
+    "fill_in_iframe",
+})
+
+
+class _EventLedger:
+    """Per-process append-only ledger for side-effect events.
+
+    P1-P4 (field_reverted, no_request_fired, occluded, new_tab/dialog/download)
+    will call `_ledger.record(kind=..., ...)` to push events here.  The
+    SideEffectMiddleware drains this after every tool call (when gated ON).
+
+    Thread-safe: asyncio tools run on a single event-loop thread, but the
+    lock is cheap insurance for any future thread-pool executor usage.
+
+    W3P1b — action_seq correlation:
+    Each event is stamped with a monotonic `_action_seq` counter that the
+    SideEffectMiddleware bumps at the START of every tool call.  drain_since(seq)
+    returns (and removes) only events whose seq >= the given threshold so the
+    middleware never surfaces stale events from a prior tool invocation.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        # W3R: bounded deque — mirrors _FieldRegistry pattern; auto-evicts oldest
+        # when full so the ledger can never grow unbounded even under heavy load.
+        self._events: collections.deque = collections.deque(maxlen=256)
+
+    def record(self, kind: str, **kwargs) -> None:
+        """Append a side-effect event stamped with the current _action_seq.
+
+        `kind` is one of the canonical kinds
+        (field_reverted, no_request_fired, occluded, new_tab, dialog, download,
+        focus_changed).
+        Additional keyword args are merged into the event dict.
+
+        W3R PRIMARY GATE: when the side-effects feature is OFF (shipping default)
+        we return immediately — nothing is built or appended, so the ledger stays
+        empty and no memory accumulates across a multi-day apply loop.
+        """
+        # W3R: PRIMARY OFF-state guard — must precede any allocation/append.
+        if not _SIDE_EFFECTS_ON:
+            return
+        event = {"kind": kind, "action_seq": _action_seq, **kwargs}
+        with self._lock:
+            self._events.append(event)
+
+    def drain(self) -> list[dict]:
+        """Return and clear all accumulated events (atomic under the lock)."""
+        with self._lock:
+            events = list(self._events)
+            # W3R: reset to a fresh bounded deque (not a bare list).
+            self._events = collections.deque(maxlen=256)
+        return events
+
+    def drain_since(self, seq: int) -> list[dict]:
+        """Return and remove only events with action_seq >= seq.
+
+        Events from before `seq` (produced by a previous tool call that wasn't
+        drained in time) are discarded rather than surfaced under the wrong tool.
+        This is the correlation half of the W3P1b action-seq scheme.
+        """
+        with self._lock:
+            keep = [e for e in self._events if e.get("action_seq", 0) >= seq]
+            # W3R: re-wrap remainder into a deque with the same maxlen to preserve
+            # the bounded invariant (list-comprehension assignment would lose it).
+            self._events = collections.deque(
+                (e for e in self._events if e.get("action_seq", 0) < seq),
+                maxlen=self._events.maxlen,
+            )
+            # Note: self._events will be empty in practice because on_call_tool
+            # always drains at the end of each tool; stale events are discarded.
+            self._events = collections.deque(maxlen=self._events.maxlen)
+        return keep
+
+
+_ledger = _EventLedger()  # module-level singleton; P1-P4 units import this
+
+# W3P1b — monotonic action-seq counter.  Bumped by SideEffectMiddleware at the
+# START of every on_call_tool so each _ledger.record() call from P1a pool-sink
+# listeners knows which tool invocation generated it.  Default-OFF safe: when
+# _SIDE_EFFECTS_ON is False the counter is never incremented and its value is 0
+# for every event — making all events belong to the notional "current action".
+_action_seq: int = 0
+
+
+# ── W3P2: FieldRegistry — bounded tracked-field set for revert-diff ──────────
+# Records every successfully-persisted fill_field / select_option write so that
+# a single batched page-world re-read after each MUTATING action can diff the
+# current DOM values against the stored ones and emit `field_reverted` events
+# when React/Angular silently blanked a field the agent set many actions ago.
+#
+# BOUNDED: at most _FIELD_REGISTRY_MAXLEN entries (deque auto-evicts oldest).
+# DEFAULT-OFF: _diff_tracked_fields() short-circuits immediately when
+#   ENTERJOBS_SIDE_EFFECTS is unset — zero added cost, byte-identical output.
+_FIELD_REGISTRY_MAXLEN = 40
+
+
+class _FieldRegistry:
+    """Bounded (capped) set of successfully-persisted field writes.
+
+    Each entry: {selector, frame_path, value, ts}
+    `frame_path` is '' for the main frame; the iframe CSS selector for frames
+    (future-proofing — the current batched re-read only queries the main frame).
+
+    Thread-safe: same asyncio single-event-loop assumption as _EventLedger.
+    """
+
+    def __init__(self, maxlen: int = _FIELD_REGISTRY_MAXLEN) -> None:
+        # deque with maxlen auto-evicts the oldest entry when full — O(1) bounded.
+        self._entries: collections.deque = collections.deque(maxlen=maxlen)
+
+    def register(self, selector: str, value: str, frame_path: str = "") -> None:
+        """Record a persisted write.  Overwrites an existing entry for the same
+        selector+frame so the stored value is always the LATEST successful write."""
+        key = (selector, frame_path)
+        # Remove any prior entry for this key (deque has no keyed overwrite).
+        self._entries = collections.deque(
+            (e for e in self._entries if (e["selector"], e["frame_path"]) != key),
+            maxlen=self._entries.maxlen,
+        )
+        self._entries.append(
+            {"selector": selector, "frame_path": frame_path, "value": value,
+             "ts": time.time()}
+        )
+
+    def snapshot(self) -> list[dict]:
+        """Return a shallow copy of all tracked entries (for the batched re-read)."""
+        return list(self._entries)
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+
+_field_registry = _FieldRegistry()  # module-level singleton
+
+
+async def _diff_tracked_fields() -> None:
+    """Batched main-world re-read of every tracked selector; emits
+    `field_reverted` ledger events for any whose current DOM value no longer
+    matches the stored persisted value.
+
+    Design constraints honoured:
+    - Reuses the SAME `await _page.evaluate(js, args)` surface as browser_evaluate
+      (stealth_browser.py line ~6969) — NOT add_init_script.
+    - BEFOREUNLOAD-SAFE: wrapped in try/except; a navigation destroying the
+      execution context ("Execution context was destroyed" / "Target closed") is
+      swallowed silently.  No event is emitted; no exception propagates.
+    - BOUNDED: only tracked selectors are re-read; set is capped at maxlen.
+    - DEFAULT-OFF: returns immediately when ENTERJOBS_SIDE_EFFECTS is unset.
+    """
+    if not _SIDE_EFFECTS_ON:
+        return
+    if _page is None:
+        return
+    entries = _field_registry.snapshot()
+    if not entries:
+        return
+
+    # Build a single batched JS call that reads all selector values in one
+    # round-trip.  Returns a list of {selector, current} dicts (null for missing
+    # elements — treated as empty string, i.e. a revert).
+    selectors = [e["selector"] for e in entries]
+    try:
+        results = await _page.evaluate(
+            """(selectors) => selectors.map(sel => {
+                try {
+                    const el = document.querySelector(sel);
+                    return {selector: sel, current: el ? (el.value !== undefined ? el.value : '') : null};
+                } catch (e) {
+                    return {selector: sel, current: null};
+                }
+            })""",
+            selectors,
+        )
+    except Exception:
+        # Execution context was destroyed (beforeunload / navigation / target closed).
+        # Swallow silently — not a revert, just a page transition.
+        return
+
+    if not isinstance(results, list):
+        return
+
+    current_map = {r["selector"]: (r.get("current") or "") for r in results if isinstance(r, dict)}
+    for entry in entries:
+        sel = entry["selector"]
+        was = entry["value"]
+        now = current_map.get(sel, "")
+        # A revert is when:
+        # - the stored value was non-empty AND
+        # - the current DOM value is empty (blanked) or materially different.
+        # We use the same tolerant _value_persisted() check: if it STILL passes,
+        # no event; if it no longer passes, the field was reverted.
+        if was and not _value_persisted(now, was):
+            _ledger.record(
+                "field_reverted",
+                selector=sel,
+                frame_path=entry["frame_path"],
+                was=was[:120],
+                now=now[:120],
+            )
+
+
+class SideEffectMiddleware(Middleware):
+    """FastMCP 2.14.4 Middleware that appends a capped `side_effects` array to
+    every tool result when ENTERJOBS_SIDE_EFFECTS is truthy.
+
+    Contract:
+    - Installs unconditionally via mcp.add_middleware() — wraps all 67 @mcp.tool()
+      calls (universal, unlike @measure_tool which covers only ~60).
+    - When _SIDE_EFFECTS_ON is False: pure pass-through, byte-identical output.
+    - When _SIDE_EFFECTS_ON is True:
+        1. Calls call_next to get the real result.
+        2. Drains _ledger events accumulated during this tool call.
+        3. Applies <=6 cap: sort by _SE_PRIORITY, keep first 6, append
+           {kind:'summary', more:N} when N>0 were dropped.
+        4. Merges `side_effects` additively into structured_content (dict tools)
+           or appends a JSON note to content[0].text (non-dict tools), WITHOUT
+           removing or reshaping any existing key.
+    - DRIVER-SIDE ONLY: zero page-world impact.
+    """
+
+    async def on_call_tool(self, context: MiddlewareContext, call_next) -> object:
+        if not _SIDE_EFFECTS_ON:
+            # Fast path — zero overhead, output unchanged.
+            return await call_next(context)
+
+        # W3P1b: bump action_seq BEFORE the tool runs so every pool-sink event
+        # produced during THIS call carries the current seq value.
+        global _action_seq
+        _action_seq += 1
+        _tool_start_seq = _action_seq
+
+        # W3P4: snapshot the passive request counter BEFORE the tool executes.
+        # Only meaningful for submit/click-shaped tools; we snapshot for ALL tools
+        # to keep the critical path branch-free, then filter after.
+        _req_before = _req_counter
+
+        result = await call_next(context)
+
+        # W3P4: ambient no_request_fired detection.
+        # If this was a submit/click-shaped action AND zero requests fired during
+        # the tool call's settle window, push a no_request_fired ledger event.
+        # BEFOREUNLOAD-safe: a navigation IS a request (delta > 0), not a false hit.
+        # Only fires when the counter was actually wired (_req_counter_wired=True).
+        try:
+            _tool_name = context.message.params.name
+        except Exception:
+            _tool_name = ""
+        if (
+            _req_counter_wired
+            and _tool_name in _SUBMIT_CLICK_TOOLS
+            and (_req_counter - _req_before) == 0
+        ):
+            _ledger.record(
+                "no_request_fired",
+                tool=_tool_name,
+                req_before=_req_before,
+                req_after=_req_counter,
+            )
+
+        # W3P1b: drain only events from THIS tool call (seq >= start seq).
+        events = _ledger.drain_since(_tool_start_seq)
+        if not events:
+            return result
+
+        # Apply <=6 cap: sort by priority index (lower = higher priority), then
+        # keep at most MAX_SIDE_EFFECTS, append a summary item for any overflow.
+        def _priority(ev: dict) -> int:
+            try:
+                return _SE_PRIORITY.index(ev.get("kind", ""))
+            except ValueError:
+                return len(_SE_PRIORITY)  # unknown kinds rank after known ones
+
+        events_sorted = sorted(events, key=_priority)
+        overflow = len(events_sorted) - MAX_SIDE_EFFECTS
+        if overflow > 0:
+            kept = events_sorted[:MAX_SIDE_EFFECTS]
+            kept.append({"kind": "summary", "more": overflow})
+        else:
+            kept = events_sorted
+
+        # Merge additively into the ToolResult.
+        # structured_content present → it's a dict tool: inject key directly.
+        # Otherwise (plain-text tool): append a JSON note to content[0].text.
+        try:
+            if result.structured_content is not None:
+                # Additive: never overwrite an existing key.
+                if "side_effects" not in result.structured_content:
+                    result.structured_content["side_effects"] = kept
+                    # Keep content[0].text in sync so the MCP text representation
+                    # matches structured_content (both consumed by Claude Code).
+                    if result.content:
+                        try:
+                            existing = json.loads(result.content[0].text)
+                            if isinstance(existing, dict) and "side_effects" not in existing:
+                                existing["side_effects"] = kept
+                                result.content[0].text = json.dumps(existing)
+                        except (json.JSONDecodeError, AttributeError, IndexError):
+                            pass
+            else:
+                # Non-dict (plain text) tool — append a JSON side-note without
+                # touching the original text.  Only add if content exists.
+                if result.content:
+                    try:
+                        note = json.dumps({"side_effects": kept})
+                        result.content[0].text = (
+                            result.content[0].text + "\n__side_effects__:" + note
+                        )
+                    except (AttributeError, IndexError):
+                        pass
+        except Exception:
+            # Safety: never let side-effect injection crash a tool call.
+            pass
+
+        return result
+
+
+# Register the universal drain point.  Must be called after mcp = FastMCP(...)
+# and before mcp.run() — registration order is preserved by FastMCP 2.14.4.
+mcp.add_middleware(SideEffectMiddleware())
 
 # ── Shared state — one browser session across all tool calls ──
 _page = None
@@ -73,11 +440,36 @@ _adapter = None   # ATS adapter — set by stealth_navigate() via get_adapter(ur
 
 mcp.add_middleware(BrowserIngressSecurityMiddleware())
 
+# ── V5 per-apply-flow URL set ─────────────────────────────────────────────────
+# Populated with _page.url at the SUCCESS moments of the apply-flow tools:
+#   check_already_applied (passed url), find_and_click_apply, fill_standard_fields,
+#   fill_quick_answers, and upload_file_smart siblings.
+# CLEARED when record_application reaches its record step (the FJ-11a MISSING_DECISION
+# hard-block at ~6151 and the already_applied short-circuit at ~6194 early-return BEFORE
+# the clear — safe: both also return before the alias guard is ever consulted, so a
+# stale carry can never write an alias; guard (i) cross-origin + guard (iii) fail-closed
+# bound it further).  Scopes to ONE apply flow — a previous round's same-ATS activity
+# must NOT vouch for this round's stale tab.  Forwarded to record_application as
+# _v5_flow_urls so store._v5_alias_guard guard (iii) can validate the confirmation redirect.
+_v5_flow_urls: set = set()
+
+# CB3: tracks whether _do_init_session reconnected over CDP (True) vs
+# launched a fresh browser (False/None).  Used by close_browser's BS-4
+# kill guard — a CDP-reconnected session must NOT tree-kill the surviving
+# shared Chrome (the chat-scope CB5 reaper owns it).
+_cdp_session_is_reconnect: bool = False
+
 # ── Brick E: Visionless PageMap session globals ──────────────────────────────
 _snap_cache: dict | None = None          # last v2 snapshot (for delta base + F's scope lookup)
 _element_registry = None                  # PageElementRegistry instance
 _region_detector = None                   # RegionDetector instance
 _snap_counter: int = 0                    # monotonic for snap_id generation
+
+# ── B4 (v0.1.61 WALLS): shadow wall-classifier prior-page_type state ─────────
+# Per-process module-global; reset on browser (re)launch / tab switch so it
+# cannot leak across rounds within a long-lived MCP process (plan R2-3).
+# Only the snapshot_page TOOL hook reads/writes this — NOT _pa.snapshot().
+_wall_prior_page_type: "str | None" = None  # None = "no prior snapshot this session"
 
 # ── Fix-16: New-tab notification buffer (session-scoped) ──────────────────────
 _pending_tab_events: list = []  # [{index, url, title}] — cleared after each snapshot read
@@ -106,10 +498,219 @@ _native_dl_ok = False  # set True once the CDP override succeeds on any page
 _cdp_dl_active = False
 _dl_inflight: dict = {}  # CDP download guid -> {name, url} between begin & completed
 
+# ── SB-01: per-page CDP session pool (pure resource hygiene) ──────────────────
+# Previously each page opened TWO separate CDP sessions back-to-back at creation
+# (one for native-download naming, one for the main-world stealth patch). A
+# page-target CDP session is browser-side state that survives navigations and only
+# detaches when the page closes, so the two setups can safely share ONE session.
+# This is PURELY internal: the identical CDP commands are sent over the same target,
+# nothing the page can observe (timing / fingerprint / behavior) changes, and on ANY
+# trouble we fall back to a fresh, un-cached session — i.e. the exact original code
+# path — so worst-case behavior is byte-identical to before. Keyed weakly by page so
+# entries drop automatically (with their browser-side session) when a tab closes.
+_page_cdp_sessions: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
+_page_cdp_lock: "asyncio.Lock | None" = None
+
+
+async def _get_page_cdp_session(page):
+    """Return a CDP session for `page`, reusing the cached one when present.
+
+    Conservative by construction: never raises for cache reasons. On any failure
+    it creates and returns a fresh `_context.new_cdp_session(page)` exactly as the
+    callers did before pooling — so this can only reduce redundant sessions, never
+    change observable behavior. A small lock serializes the get-or-create so the two
+    concurrent per-page setup tasks (native-downloads + main-world stealth) share one
+    session instead of racing to create two.
+    """
+    global _page_cdp_lock
+    try:
+        if _page_cdp_lock is None:
+            _page_cdp_lock = asyncio.Lock()
+        async with _page_cdp_lock:
+            existing = _page_cdp_sessions.get(page)
+            if existing is not None:
+                return existing
+            sess = await _context.new_cdp_session(page)
+            try:
+                _page_cdp_sessions[page] = sess
+            except TypeError:
+                pass  # page not weak-referenceable — still return a working session
+            return sess
+    except Exception:
+        # Fall back to the original behavior exactly: a fresh, un-cached session.
+        return await _context.new_cdp_session(page)
+
+
+# ── SB-02: long-session memory hygiene (pure resource hygiene) ────────────────
+# Bounds for caches that otherwise grow append-only over a long multi-apply session.
+# Caps are set far above any realistic single-session usage, so behavior is identical
+# in practice; they only bound pathological growth. A text-cache miss simply re-scrapes
+# (same text returned — within the existing tab-switch/restart cache-reset envelope),
+# and gc.collect() runs in THIS MCP process only (never the browser), so it cannot
+# affect any page-side timing / fingerprint / stealth signal.
+_TEXT_CACHE_CAP = 128       # max distinct (url, hash, scope, max_chars) entries retained
+_DOWNLOADS_CAP = 1000       # max download-metadata rows retained in memory
+_text_cache_evictions = 0   # eviction counter that gates an occasional gc.collect()
+
 # Copy each completed download's filename to the macOS clipboard (pbcopy) so it can be
 # pasted to locate the file. Default ON; disable with STEALTH_COPY_DOWNLOAD_NAME=0.
 _COPY_DOWNLOAD_NAME = os.getenv("STEALTH_COPY_DOWNLOAD_NAME", "1").strip().lower() not in (
     "0", "false", "no", "off")
+
+# ── P3c: organic-navigate-as-default (DEFAULT ON — disable with STEALTH_ORGANIC_NAV=0) ─
+# When ON, stealth_navigate routes NEW / cross-site destinations through
+# organic_navigate (real Google search → click-through → correct cross-site
+# Referer + Sec-Fetch-Site headers).  Same-site / already-on-domain navigations
+# stay DIRECT (no round-trip Google search for same-site continuations).
+# Set STEALTH_ORGANIC_NAV=0 to revert stealth_navigate to the pre-P3c direct-goto
+# behavior globally.  The fallback inside organic_navigate (goto+Referer) always
+# fires when the search path fails, so nothing that works today can break.
+_ORGANIC_NAV_DEFAULT = os.getenv("STEALTH_ORGANIC_NAV", "1").strip().lower() not in (
+    "0", "false", "no", "off")
+
+# ── SB-T2-01: opt-in request interception (DEFAULT OFF — stealth-critical) ─────
+# Blocking heavy 3rd-party subresources (analytics/ad/tracker/heavy-media CDNs a
+# real browser + adblocker would skip) cuts network + renderer heap + CPU at once
+# on the stealth Chromium. BUT page.route() runs through CDP `Fetch.enable` (a
+# documented automation tell) and selectively dropping requests diverges the
+# network fingerprint from real Chrome. So it is GATED behind REQUEST_BLOCKING=1
+# and DEFAULT OFF. When off, NO route() is ever registered → no Fetch.enable, and
+# the network path is byte-for-byte identical to today (zero stealth risk).
+# After enabling, re-run audit_detectability(deep=True); roll back (unset the env)
+# on ANY new HARD failure. NEVER blocks 1st-party, form/validation, anti-fraud,
+# or CAPTCHA resources (the NEVER_BLOCK allowlist below always wins).
+# DECIDED 2026-06-28: stays OPT-IN ONLY — NOT auto-enabled (unlike POTATO_BROWSER),
+# because the Fetch.enable tell + network-fingerprint divergence are real detection
+# risks. Revisit only if a live audit_detectability(deep=True) proves it clean.
+_REQUEST_BLOCKING = os.getenv("REQUEST_BLOCKING", "").strip().lower() in (
+    "1", "true", "yes", "on")
+
+# Known-heavy 3rd-party host SUFFIXES a real browser + adblocker would skip. These
+# are pure analytics / ad-network / pixel-tracker / session-replay / heavy-media
+# CDNs — NEVER an ATS's own form/validation/anti-fraud origin. Matched by hostname
+# suffix. Conservative by design: when uncertain, a host is NOT listed (we let it
+# through), because a false-block is a functionality/stealth regression and a
+# missed-block is merely a smaller perf win.
+_BLOCK_HOST_SUFFIXES = (
+    # Analytics / tag managers
+    "google-analytics.com", "googletagmanager.com", "analytics.google.com",
+    "stats.g.doubleclick.net", "mixpanel.com", "segment.com", "segment.io",
+    "amplitude.com", "heap.io", "heapanalytics.com", "clarity.ms",
+    "fullstory.com", "mouseflow.com", "hotjar.com", "hotjar.io",
+    "logrocket.com", "logr-ingest.com", "smartlook.com", "quantserve.com",
+    "quantcount.com", "scorecardresearch.com", "chartbeat.com", "chartbeat.net",
+    "newrelic.com", "nr-data.net", "bam.nr-data.net", "sentry.io",
+    # Ad networks / exchanges / pixels
+    "doubleclick.net", "googlesyndication.com", "googleadservices.com",
+    "adservice.google.com", "adnxs.com", "rubiconproject.com", "pubmatic.com",
+    "openx.net", "criteo.com", "criteo.net", "taboola.com", "outbrain.com",
+    "adsystem.com", "casalemedia.com", "33across.com", "bidswitch.net",
+    "bat.bing.com", "ads-twitter.com", "static.ads-twitter.com",
+    "connect.facebook.net", "ads.linkedin.com", "px.ads.linkedin.com",
+    "analytics.tiktok.com", "sc-static.net", "tr.snapchat.com",
+    "ct.pinterest.com", "s.pinimg.com",
+)
+
+# NEVER block these — they always take precedence over a block match. Covers
+# CAPTCHA, anti-fraud / bot-management, and consent vendors an ATS inspects for
+# presence. (Suffix-matched.) Dropping any of these would either break the form
+# or flip an anti-fraud signal → a hard stealth/functionality regression.
+_NEVER_BLOCK_HOST_SUFFIXES = (
+    "recaptcha.net", "gstatic.com", "google.com/recaptcha", "hcaptcha.com",
+    "arkoselabs.com", "funcaptcha.com", "datadome.co", "perimeterx.net",
+    "px-cloud.net", "akamai.net", "akamaihd.net", "akamaized.net",
+    "cloudflare.com", "challenges.cloudflare.com", "turnstile",
+    "fingerprint.com", "fpjs.io", "fpjs.pub", "castle.io", "kasada.io",
+    "shieldsquare.com", "imperva.com", "incapsula.com", "distilnetworks.com",
+    "onetrust.com", "cookielaw.org", "trustarc.com", "usercentrics.eu",
+)
+
+# ── U2: Google-wall circuit-breaker (digest C11) ─────────────────────────────
+# Pure function: no browser, no I/O. Place here so it is importable by the
+# _login_fix_selftest.py without triggering heavy MCP module-level side-effects.
+
+# Sign-in host suffixes where the Google security-wall phrases are meaningful.
+# Scoped tightly to avoid false positives on job-posting pages that happen to
+# contain the word "secure".
+_GOOGLE_SIGNIN_HOST_SUFFIXES = (
+    "accounts.google.com",
+    "accounts.youtube.com",
+)
+
+# Curated Google block phrase signatures (exact substrings, case-sensitive).
+# These appear verbatim in the page innerText/title when Chrome's transport
+# detection (--remote-debugging-port / --remote-debugging-pipe / Patchright CDP)
+# triggers the "This browser or app may not be secure" interstitial.
+_GOOGLE_WALL_SIGNATURES = (
+    "Couldn't sign you in",
+    "This browser or app may not be secure",
+    "may not be secure",
+    "browser or app may not be secure",
+)
+
+
+def _detect_security_wall(text: str, url: str) -> "dict | None":
+    """Detect a Google sign-in security-wall interstitial.
+
+    Scans `text` (page innerText/title) for a curated set of Google-block
+    phrases and returns a structured event dict when a match is found on a
+    Google sign-in host, else None.
+
+    Host-scoped: only fires on accounts.google.com / accounts.youtube.com
+    (and paths prefixed with a sign-in suffix) to avoid false positives on
+    job-posting pages that merely contain the word "secure".
+
+    Pure function — no I/O, no browser, no global state.  Safe to unit-test
+    by pointing at fixture strings.
+
+    Returns:
+        dict with keys {status, signature, snippet, host} on a hit.
+        None on no match (no wall detected).
+    """
+    if not text or not url:
+        return None
+
+    # Extract host from URL (best-effort; don't let a malformed URL crash).
+    try:
+        from urllib.parse import urlparse
+        host = urlparse(url).netloc.lower().lstrip("www.")
+    except Exception:
+        host = url.lower()
+
+    # Host gate: only fire on Google sign-in domains.
+    is_signin_host = any(host == s or host.endswith("." + s)
+                         for s in _GOOGLE_SIGNIN_HOST_SUFFIXES)
+    if not is_signin_host:
+        return None
+
+    # Scan for block signatures.
+    for sig in _GOOGLE_WALL_SIGNATURES:
+        if sig in text:
+            # Build a ±120-char snippet around the match for observability.
+            idx = text.index(sig)
+            start = max(0, idx - 120)
+            end = min(len(text), idx + len(sig) + 120)
+            snippet = text[start:end].replace("\n", " ")
+            return {
+                "status": "blocked_by_security",
+                "signature": sig,
+                "snippet": snippet,
+                "host": host,
+            }
+
+    return None
+
+
+# SB-T2-02: per-context page (tab) cap. Bounds open tabs (each carries real
+# per-tab RAM on a 4GB box). This is CAP + WARN ONLY — it NEVER auto-closes a
+# page, because a background tab can hold a pending download, element-registry
+# state, or an active application. Default generous (8). Set MAX_PAGES_PER_CONTEXT.
+try:
+    _MAX_PAGES_PER_CONTEXT = int(os.getenv("MAX_PAGES_PER_CONTEXT", "8"))
+except (TypeError, ValueError):
+    _MAX_PAGES_PER_CONTEXT = 8
+if _MAX_PAGES_PER_CONTEXT < 1:
+    _MAX_PAGES_PER_CONTEXT = 8
 
 # Patchright's raw download artifacts (GUID-named) land in this interim dir (set as
 # downloads_path in browser_pool). The per-page handler copies them OUT to
@@ -126,23 +727,31 @@ def _namemap_update(guid_path: str, real_name) -> None:
     Best-effort, cross-process safe via flock (pooled instances share the interim dir)."""
     try:
         STEALTH_INTERIM_DIR.mkdir(parents=True, exist_ok=True)
-        import fcntl
-        with open(STEALTH_INTERIM_DIR / ".namemap.lock", "w") as lockf:
-            fcntl.flock(lockf, fcntl.LOCK_EX)
+        # fcntl is POSIX-only; on Windows it's unavailable. Fall back to an
+        # unlocked read-modify-write so the namemap still records on Windows
+        # instead of being skipped entirely (cross-process locking is lost).
+        try:
+            import fcntl
+        except ImportError:
+            fcntl = None
+        with open(STEALTH_INTERIM_DIR / ".namemap.lock", "w", encoding="utf-8") as lockf:
+            if fcntl is not None:
+                fcntl.flock(lockf, fcntl.LOCK_EX)
             try:
                 data = {}
                 if _NAMEMAP_PATH.exists():
                     try:
-                        data = json.loads(_NAMEMAP_PATH.read_text() or "{}")
+                        data = json.loads(_NAMEMAP_PATH.read_text(encoding="utf-8") or "{}")
                     except Exception:
                         data = {}
                 if real_name is None:
                     data.pop(guid_path, None)
                 else:
                     data[guid_path] = real_name
-                _NAMEMAP_PATH.write_text(json.dumps(data))
+                _NAMEMAP_PATH.write_text(json.dumps(data), encoding="utf-8")
             finally:
-                fcntl.flock(lockf, fcntl.LOCK_UN)
+                if fcntl is not None:
+                    fcntl.flock(lockf, fcntl.LOCK_UN)
     except Exception:
         pass
 
@@ -150,7 +759,7 @@ def _namemap_update(guid_path: str, real_name) -> None:
 def _namemap_read() -> dict:
     """Return the GUID-interim -> real-name map (best-effort, empty on any error)."""
     try:
-        return json.loads(_NAMEMAP_PATH.read_text() or "{}")
+        return json.loads(_NAMEMAP_PATH.read_text(encoding="utf-8") or "{}")
     except Exception:
         return {}
 
@@ -256,7 +865,7 @@ async def _enable_native_downloads(page) -> None:
     so _on_download records-only (no rename); on failure the save_as fallback stays."""
     global _native_dl_ok
     try:
-        cdp = await _context.new_cdp_session(page)
+        cdp = await _get_page_cdp_session(page)  # SB-01: pooled per-page session
         await cdp.send("Browser.setDownloadBehavior", {
             "behavior": "allow",
             "downloadPath": str(STEALTH_DOWNLOAD_DIR),
@@ -274,10 +883,20 @@ async def _enable_main_world_stealth(page) -> None:
     worldName runs in the MAIN world — the world websites actually see. runImmediately
     patches the already-loaded document; the registration also re-applies on every future
     navigation in this page (and its child frames). Best-effort: on failure the
-    (Patchright-neutralized) isolated init script remains — no worse than before."""
+    (Patchright-neutralized) isolated init script remains — no worse than before.
+
+    B5/6-b guard — NEVER add Runtime.enable here (and never add it anywhere in the
+    apply-session hot path). Calling CDP Runtime.enable fires Runtime.executionContextCreated
+    events detectable by page JS — the canonical rebrowser/CreepJS "Runtime.enable" tell.
+    Patchright's control path is intentionally Runtime.enable-free; this function MUST use
+    only Page.enable + Page.addScriptToEvaluateOnNewDocument (both already present below).
+    Honest limit: full closure of Runtime.enable-class detection is inherent to any
+    CDP-driven browser — eliminating it entirely requires a non-CDP control path, which is
+    out of scope for this wave.
+    """
     try:
         from anti_detection.browser_pool import MAIN_WORLD_STEALTH_JS
-        cdp = await _context.new_cdp_session(page)
+        cdp = await _get_page_cdp_session(page)  # SB-01: pooled per-page session
         try:
             await cdp.send("Page.enable")
         except Exception:
@@ -288,6 +907,72 @@ async def _enable_main_world_stealth(page) -> None:
         })
     except Exception as e:
         logger.warning("main-world stealth CDP setup failed (%s)", e)
+
+
+def _should_block_request(url: str) -> bool:
+    """Pure decision: should this request URL be aborted under REQUEST_BLOCKING?
+
+    NEVER-block allowlist (CAPTCHA / anti-fraud / consent) ALWAYS wins over the
+    heavy-3rd-party blocklist. Conservative: anything not explicitly listed in
+    _BLOCK_HOST_SUFFIXES is allowed through. Pure + side-effect-free so it can be
+    unit-tested and reasoned about in isolation.
+    """
+    try:
+        from urllib.parse import urlsplit
+        parts = urlsplit(url)
+        host = (parts.hostname or "").lower()
+        if not host:
+            return False
+        path = (parts.path or "").lower()
+        host_and_path = host + path
+        # Allowlist precedence: CAPTCHA / anti-fraud / consent are never blocked.
+        for never in _NEVER_BLOCK_HOST_SUFFIXES:
+            if never in host or never in host_and_path:
+                return False
+        # Block only known-heavy 3rd-party hosts (suffix match on the hostname).
+        for suf in _BLOCK_HOST_SUFFIXES:
+            if "/" in suf:
+                if suf in host_and_path:
+                    return True
+            elif host == suf or host.endswith("." + suf):
+                return True
+        return False
+    except Exception:
+        # On any parse trouble, FAIL OPEN (allow) — never risk dropping a needed
+        # request. Identical to the default no-blocking behavior.
+        return False
+
+
+async def _install_request_blocking(page) -> None:
+    """OPT-IN (REQUEST_BLOCKING=1): register a page.route handler that aborts
+    known-heavy 3rd-party subresources (analytics/ad/tracker/heavy-media). When
+    the env is OFF this is a no-op and NO route() is registered — so there is no
+    CDP Fetch.enable tell and the network fingerprint is byte-for-byte unchanged.
+
+    Stealth-safe by construction: the NEVER_BLOCK allowlist (CAPTCHA / anti-fraud
+    / consent) always wins, 1st-party form/validation resources are never in the
+    blocklist, and the handler FAILS OPEN (route.continue_) on any error.
+    """
+    if not _REQUEST_BLOCKING:
+        return
+    async def _route_handler(route):
+        try:
+            req = route.request
+            if _should_block_request(req.url):
+                await route.abort()
+                return
+        except Exception:
+            pass
+        # Default / fail-open: let the request proceed exactly as without routing.
+        try:
+            await route.continue_()
+        except Exception:
+            pass
+    try:
+        await page.route("**/*", _route_handler)
+        logger.info("REQUEST_BLOCKING=1 — heavy 3rd-party interception armed on page")
+    except Exception as e:
+        logger.warning("request-blocking route install failed (%s) — proceeding unfiltered", e)
 
 
 async def _setup_cdp_downloads() -> None:
@@ -398,16 +1083,52 @@ try:  # cross-platform data dir (repo .session_cache in dev; per-OS app-data whe
 except ImportError:
     from mcp_server.app_paths import data_dir as _data_dir
 _SESSION_CACHE_DIR = _data_dir()
-_COOKIE_SNAPSHOT_PATH = _SESSION_CACHE_DIR / "cookies_snapshot.json"
+# FB: Re-anchor snapshot paths to the ACTIVE leased profile dir so that each
+# per-slot profile keeps its OWN cookie+fingerprint snapshot and cross-profile
+# contamination is impossible.  Falls back to the global session-cache root for
+# any launch that does not set STEALTH_PROFILE_DIR (e.g. a headless CI run
+# with no pool), preserving the original single-profile behaviour exactly.
+_STEALTH_PROFILE_DIR_ENV = os.getenv("STEALTH_PROFILE_DIR", "").strip()
+_ACTIVE_PROFILE_DIR = (
+    Path(_STEALTH_PROFILE_DIR_ENV)
+    if _STEALTH_PROFILE_DIR_ENV
+    else _SESSION_CACHE_DIR / "chrome_profile"
+)
+_COOKIE_SNAPSHOT_PATH = _ACTIVE_PROFILE_DIR / "cookies_snapshot.json"
 
 # Fingerprint snapshot — paired with cookies so a same-site restart looks
 # like the same identity (not cookie theft) to behavioral anti-bot systems.
-_FINGERPRINT_SNAPSHOT_PATH = _SESSION_CACHE_DIR / "fingerprint_snapshot.json"
+_FINGERPRINT_SNAPSHOT_PATH = _ACTIVE_PROFILE_DIR / "fingerprint_snapshot.json"
 _current_fingerprint: "dict | None" = None   # {user_agent, viewport, locale}
 
 # Legacy marker path — retained only so module load can sweep stale markers
 # left over from the Fix-22 implementation. No new code writes this file.
 _CLEAN_SHUTDOWN_MARKER = _SESSION_CACHE_DIR / "clean_shutdown.marker"
+
+# ── PL-6(a): Dedicated MCP-bridge log ────────────────────────────────────────
+# Writes a persistent on-disk log so bridge death is visible even when the
+# higher-level Electron exit log has no MCP-level detail. Rotates at 5 MB,
+# keeps 3 backups. Tolerate failures (read-only filesystem, test sandbox).
+_BRIDGE_LOG_PATH: "Path | None" = None
+try:
+    import logging.handlers as _log_handlers
+    _bridge_log_dir = _data_dir() / "logs"
+    _bridge_log_dir.mkdir(parents=True, exist_ok=True)
+    _BRIDGE_LOG_PATH = _bridge_log_dir / "stealth-bridge.log"
+    _bridge_fh = _log_handlers.RotatingFileHandler(
+        str(_BRIDGE_LOG_PATH), maxBytes=5 * 1024 * 1024, backupCount=3,
+        encoding="utf-8",
+    )
+    _bridge_fh.setFormatter(logging.Formatter(
+        "%(asctime)s [%(levelname)s] %(message)s",
+        datefmt="%Y-%m-%dT%H:%M:%S",
+    ))
+    _bridge_fh.setLevel(logging.DEBUG)
+    logger.addHandler(_bridge_fh)
+    logger.info("PL-6 bridge-log → %s", _BRIDGE_LOG_PATH)
+except Exception as _bridge_log_exc:
+    logger.warning("PL-6: could not wire bridge log file: %s", _bridge_log_exc)
+# ─────────────────────────────────────────────────────────────────────────────
 
 # Fix-23: Session snapshots survive any shutdown (clean or unclean) for up
 # to SNAPSHOT_TTL_SECONDS from the last save. Every save (stealth_navigate,
@@ -512,7 +1233,7 @@ async def _snapshot_tab_state() -> None:
             _SESSION_CACHE_DIR.mkdir(exist_ok=True)
             tabs_path = _SESSION_CACHE_DIR / "tabs.json"
             tmp = Path(str(tabs_path) + ".tmp")
-            tmp.write_text(json.dumps(new_state))
+            tmp.write_text(json.dumps(new_state), encoding="utf-8")
             os.replace(tmp, tabs_path)
         except Exception:
             pass
@@ -534,9 +1255,12 @@ async def _snapshot_cookies_to_disk() -> "str | None":
         return None
     try:
         _SESSION_CACHE_DIR.mkdir(exist_ok=True)
+        # The snapshot lives beside the active profile (per-profile snapshots); that dir may not
+        # exist yet when a NAMED profile (attach_profile) is the one running.
+        _COOKIE_SNAPSHOT_PATH.parent.mkdir(parents=True, exist_ok=True)
         cookies = await _context.cookies()
         tmp = Path(str(_COOKIE_SNAPSHOT_PATH) + ".tmp")
-        tmp.write_text(json.dumps(cookies, indent=2))
+        tmp.write_text(json.dumps(cookies, indent=2), encoding="utf-8")
         os.replace(tmp, _COOKIE_SNAPSHOT_PATH)
         logger.info("Snapshotted %d cookies to %s", len(cookies), _COOKIE_SNAPSHOT_PATH)
         _persist_named_cookie_json(cookies)
@@ -598,17 +1322,146 @@ async def _merge_named_cookie_json(name: str) -> int:
         return 0
 
 
-async def _restore_cookies_from_disk() -> int:
+async def _snapshot_login_data() -> "str | None":
+    """K2: Union-merge the active profile's Login Data into the shared store.
+
+    Called immediately beside _snapshot_cookies_to_disk() in stop() and
+    close_browser() — the close/stop pair is the load-bearing seam (plan §EXACT
+    SEAMS RC-K2).
+
+    Gates (both required; skip silently when either fails):
+      1. Pool provenance == 'real' (real Chrome).  Bundled Patchright "Chrome for
+         Testing" uses a different os_crypt key; cross-boundary merge corrupts
+         Login Data.
+      2. Source profile lock state ∈ {'dead', 'free'} — Chrome holds an exclusive
+         SQLite lock while running; reading a live-locked DB yields corrupt data.
+
+    temp-fallback profiles (stealth_profile_fallback_*) are explicitly SKIPPED —
+    they are throwaway and never carry durable login data.
+
+    The shared DB path defaults to
+    ``<_SESSION_CACHE_DIR>/login_data_shared.db`` and can be overridden via the
+    ``ENTERJOBS_LOGIN_SHARED_DB`` environment variable.
+
+    This brick ONLY writes the shared store — it NEVER writes into a profile's
+    Login Data (that is K3's job).
+
+    Fully wrapped — never raises.  Returns the shared DB path on success, None
+    otherwise.
+    """
+    try:
+        # ── Resolve the active profile dir ────────────────────────────────────
+        active_dir: "str | None" = None
+        if _pool is not None:
+            try:
+                active_dir = getattr(_pool, "_persistent_profile_dir", None)
+            except Exception:
+                pass
+        if not active_dir:
+            # Fall back to the module-level env-derived path.
+            active_dir = str(_ACTIVE_PROFILE_DIR)
+
+        # ── Skip temp-fallback profiles ────────────────────────────────────────
+        import os as _os
+        if _os.path.basename(active_dir).startswith("stealth_profile_fallback_"):
+            logger.debug(
+                "_snapshot_login_data: skipping temp-fallback profile %s", active_dir
+            )
+            return None
+
+        login_data_path = _os.path.join(active_dir, "Default", "Login Data")
+        if not _os.path.isfile(login_data_path):
+            logger.debug(
+                "_snapshot_login_data: no Login Data at %s — nothing to merge",
+                login_data_path,
+            )
+            return None
+
+        # ── Gate 1: provenance == 'real' ──────────────────────────────────────
+        provenance: str = ""
+        if _pool is not None:
+            try:
+                provenance = getattr(_pool, "_launch_provenance", "") or ""
+            except Exception:
+                pass
+        import mcp_server.login_data_store as _lds
+        if not _lds.provenance_ok(provenance):
+            logger.debug(
+                "_snapshot_login_data: skipping (provenance=%r != 'real')", provenance
+            )
+            return None
+
+        # ── Gate 2: source lock state ∈ {'dead','free'} ───────────────────────
+        try:
+            from anti_detection.browser_pool import _profile_lock_state
+        except ImportError:
+            try:
+                from job_search.anti_detection.browser_pool import _profile_lock_state
+            except ImportError:
+                logger.debug(
+                    "_snapshot_login_data: _profile_lock_state unavailable — skipping"
+                )
+                return None
+        lock_state = _profile_lock_state(active_dir)
+        if not _lds.source_lock_ok(lock_state):
+            logger.debug(
+                "_snapshot_login_data: skipping (lock_state=%r not in {dead,free})",
+                lock_state,
+            )
+            return None
+
+        # ── Resolve shared DB path ─────────────────────────────────────────────
+        shared_db = _os.environ.get("ENTERJOBS_LOGIN_SHARED_DB", "").strip()
+        if not shared_db:
+            shared_db = str(_SESSION_CACHE_DIR / "login_data_shared.db")
+
+        # ── Merge ──────────────────────────────────────────────────────────────
+        _lds.union_merge(login_data_path, shared_db)
+        logger.info(
+            "_snapshot_login_data: merged %s → %s (provenance=%r lock=%r)",
+            login_data_path, shared_db, provenance, lock_state,
+        )
+        return shared_db
+
+    except Exception as _e:
+        logger.warning("_snapshot_login_data failed: %s", _e)
+        return None
+
+
+async def _restore_cookies_from_disk(path=None) -> int:
     """Load cookies from the snapshot into the fresh _context after respawn.
+
+    Args:
+        path: Explicit path (str or Path) to a cookies_snapshot.json file.
+              When None (default) uses _COOKIE_SNAPSHOT_PATH — the module-level
+              path frozen at load time from STEALTH_PROFILE_DIR.  Pass an
+              explicit path to import from a different profile dir (BS-3:
+              seeding a fresh/fallback profile from the origin profile's rich
+              snapshot without changing snapshot WRITE paths).
+
     Returns count restored (0 if snapshot missing or context not ready)."""
-    if _context is None or not _COOKIE_SNAPSHOT_PATH.exists():
+    snapshot_path = Path(path) if path is not None else _COOKIE_SNAPSHOT_PATH
+    if path is None and not snapshot_path.exists():
+        # Upgrade path: installs synced before per-profile snapshots kept a single
+        # <data_dir>/cookies_snapshot.json — read it once rather than lose those logins.
+        _legacy = _SESSION_CACHE_DIR / "cookies_snapshot.json"
+        if _legacy.exists():
+            snapshot_path = _legacy
+    if _context is None or not snapshot_path.exists():
         return 0
     try:
-        cookies = json.loads(_COOKIE_SNAPSHOT_PATH.read_text())
+        cookies = json.loads(snapshot_path.read_text(encoding="utf-8"))
         if not cookies:
             return 0
         await _context.add_cookies(cookies)
-        logger.info("Restored %d cookies from %s", len(cookies), _COOKIE_SNAPSHOT_PATH)
+        logger.info("Restored %d cookies from %s", len(cookies), snapshot_path)
+        if path is None and snapshot_path != _COOKIE_SNAPSHOT_PATH:
+            # Consume the legacy file (rename, never delete) so it seeds exactly one
+            # profile instead of every new one, and stops bypassing the 7-day TTL sweep.
+            try:
+                os.replace(snapshot_path, Path(str(snapshot_path) + ".migrated"))
+            except OSError as _mig_e:
+                logger.debug("legacy cookie snapshot not renamed: %s", _mig_e)
         return len(cookies)
     except Exception as e:
         logger.warning("_restore_cookies_from_disk failed: %s", e)
@@ -640,8 +1493,9 @@ def _save_fingerprint_to_disk(fp: dict) -> bool:
         pass
     try:
         _SESSION_CACHE_DIR.mkdir(exist_ok=True)
+        _FINGERPRINT_SNAPSHOT_PATH.parent.mkdir(parents=True, exist_ok=True)
         tmp = Path(str(_FINGERPRINT_SNAPSHOT_PATH) + ".tmp")
-        tmp.write_text(json.dumps(fp, default=str))
+        tmp.write_text(json.dumps(fp, default=str), encoding="utf-8")
         os.replace(tmp, _FINGERPRINT_SNAPSHOT_PATH)
         logger.info("Fingerprint snapshotted to %s (UA=%s...)",
                     _FINGERPRINT_SNAPSHOT_PATH,
@@ -662,7 +1516,7 @@ def _load_fingerprint_from_disk() -> "dict | None":
     if not _FINGERPRINT_SNAPSHOT_PATH.exists():
         return None
     try:
-        data = json.loads(_FINGERPRINT_SNAPSHOT_PATH.read_text())
+        data = json.loads(_FINGERPRINT_SNAPSHOT_PATH.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
             return None
         return data
@@ -990,8 +1844,21 @@ def _system_health() -> dict:
     cpu = _check_cpu_pressure()
     orph = _check_orphan_mcps()
 
+    # PL-6-fix: _check_memory_pressure may return level='warn' (macOS pressure
+    # signal + psutil moderate path). Normalize raw probe levels to the severity
+    # vocabulary before lookup so severity[level] never raises KeyError.
+    _LEVEL_NORM: "dict[str, str]" = {"warn": "moderate"}
+    _VALID = {"none", "moderate", "high", "critical"}
+
+    def _norm(level: str) -> str:
+        level = _LEVEL_NORM.get(level, level)
+        return level if level in _VALID else "none"
+
+    mem_level = _norm(mem.get("level", "none"))
+    cpu_level = _norm(cpu.get("level", "none"))
+
     severity = {"none": 0, "moderate": 1, "high": 2, "critical": 3}
-    worst = max(severity[mem["level"]], severity[cpu["level"]])
+    worst = max(severity[mem_level], severity[cpu_level])
     level_list = ["none", "moderate", "high", "critical"]
     overall = level_list[worst]
     # Orphans bump severity to at least "moderate" if present
@@ -1004,6 +1871,29 @@ def _system_health() -> dict:
         "cpu": cpu,
         "orphans": orph,
     }
+
+
+def _sample_health(step: str, extra: "dict | None" = None) -> dict:
+    """PL-6(b): Sample system health around a risky step and write to the bridge log.
+
+    step  — label e.g. 'captcha_pre', 'upload_post', 'sso_wall'
+    extra — optional context key/values included in the log line
+    Returns the raw health dict so callers can inspect it if needed.
+    """
+    try:
+        health = _system_health()
+    except Exception as _e:
+        health = {"level": "unknown", "error": str(_e)}
+    parts = [
+        f"step={step}",
+        f"level={health.get('level', '?')}",
+        f"mem_free_mb={health.get('memory', {}).get('free_mb', '?')}",
+        f"cpu_load1m={health.get('cpu', {}).get('load_1m', '?')}",
+    ]
+    if extra:
+        parts += [f"{k}={v}" for k, v in extra.items()]
+    logger.info("PL-6 health_sample %s", " ".join(parts))
+    return health
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -1089,11 +1979,50 @@ def _dead_browser_error(reason: str = "browser_died", detail: "str | None" = Non
     return payload
 
 
-def _require_alive_browser() -> "dict | None":
+async def _require_alive_browser() -> "dict | None":
     """Call at top of every MCP tool. Returns rich error payload if dead,
-    None if alive. Centralizes all guard logic."""
+    None if alive. Centralizes all guard logic.
+
+    Self-heal: if the browser is dead AND system health is auto_safe
+    (level 'none' or 'moderate'), attempts ONE in-process restart_browser()
+    recovery before returning the dead-browser error. This allows the agent
+    to continue a session after a crash without manual intervention.
+    _dead_browser_error, restart_browser, get_system_health, and
+    wait_for_stability are all preserved untouched.
+    """
     if _is_browser_alive():
         return None
+    # Browser is dead — check if a silent auto-recovery is safe.
+    health = _system_health()
+    auto_safe = health["level"] in ("none", "moderate")
+    if auto_safe:
+        logger.info(
+            "_require_alive_browser: browser dead, system healthy (%s) — "
+            "attempting one in-process auto-recovery via restart_browser()",
+            health["level"],
+        )
+        try:
+            result = await restart_browser()
+            if result.get("restarted"):
+                logger.info(
+                    "_require_alive_browser: auto-recovery succeeded "
+                    "(url=%s, tabs_restored=%s)",
+                    result.get("url"),
+                    result.get("tabs_restored"),
+                )
+                return None  # recovered — tell caller browser is now alive
+            else:
+                logger.warning(
+                    "_require_alive_browser: auto-recovery restart_browser() "
+                    "returned restarted=False: %s",
+                    result.get("error"),
+                )
+        except Exception as exc:
+            logger.warning(
+                "_require_alive_browser: auto-recovery raised %s: %s",
+                type(exc).__name__, exc,
+            )
+    # Either not auto_safe, or recovery failed — return the standard error.
     return _dead_browser_error()
 
 
@@ -1121,12 +2050,216 @@ async def _ensure_session(url: str = None):
         await _do_navigate_session(url)
 
 
+async def _post_launch_blank_tab_hygiene(settle_s: float = 1.5):
+    """FB16-TABS: close surplus about:blank tabs right after a FRESH persistent-
+    context spawn, so the owner sees only the restored real tabs (or exactly one
+    page from an empty profile) instead of extra blank tabs.
+
+    Rules (best-effort, NEVER raises):
+    - Wait briefly for Chrome to settle after launch (restored tabs can briefly
+      report about:blank before their real URL commits).
+    - If >=1 page has a NON-about:blank URL -> close every page whose url is
+      exactly 'about:blank'.
+    - If ALL pages are about:blank -> keep exactly ONE (the current _page) and
+      close the rest.
+    - NEVER close a page that has begun navigating: re-check page.url immediately
+      before each close; on ANY exception, skip that page (it survives).
+    - Re-point the module _page to a surviving page if it was closed — prefer the
+      LAST real (non-blank) tab.
+
+    Spawn-only by construction: called solely from _do_init_session's persistent
+    fresh-launch branch. NOT called on reconnect-to-alive paths and NOT on the
+    ephemeral restart-with-open-tabs flow (which intentionally preserves pages).
+    Does not touch cookie snapshots or _mark_profile_clean.
+    """
+    global _page
+    try:
+        if settle_s > 0:
+            await asyncio.sleep(settle_s)
+        pages = list(_context.pages)
+        if len(pages) <= 1:
+            return  # nothing surplus to clean
+        has_real = any((p.url or "") != "about:blank" for p in pages)
+        # All-blank profile: keep exactly one blank (the current _page if it is
+        # among them, else the first) and close the rest.
+        keep_blank_id = None
+        if not has_real:
+            keep_blank_id = id(_page) if _page in pages else id(pages[0])
+        closed = 0
+        for p in pages:
+            try:
+                if not has_real and id(p) == keep_blank_id:
+                    continue
+                # Re-check the URL IMMEDIATELY before closing — the page may have
+                # begun navigating since enumeration (late restore commit).
+                if (p.url or "") != "about:blank":
+                    continue  # real/navigating page — never close
+                if p.is_closed():
+                    continue
+                await p.close()
+                closed += 1
+            except Exception:
+                continue  # best-effort: a page we failed to close simply survives
+        # Re-point _page if hygiene closed it — prefer the LAST real tab.
+        try:
+            if _page is None or _page.is_closed():
+                live = [p for p in _context.pages if not p.is_closed()]
+                real_live = [p for p in live if (p.url or "") != "about:blank"]
+                pick = real_live or live
+                if pick:
+                    _page = pick[-1]
+                    _page.set_default_timeout(30_000)
+        except Exception:
+            pass
+        if closed:
+            logger.info(
+                "FB16-TABS spawn hygiene: closed %d surplus about:blank tab(s); "
+                "%d page(s) remain.", closed, len(_context.pages))
+    except Exception as e:
+        # Hygiene is strictly best-effort — never let it break a spawn.
+        logger.debug("FB16-TABS spawn hygiene skipped: %s", e)
+
+
+# ── B5/6-b: OS-derived timezone resolver ──────────────────────────────────────
+# Returns the IANA timezone string that should be passed to Playwright's
+# create_persistent_context().  Priority:
+#   (a) STEALTH_TIMEZONE_ID env override — lets a proxy-pinned user force e.g.
+#       "America/Chicago" deliberately.
+#   (b) Real OS IANA timezone, resolved cross-platform:
+#       • tzlocal.get_localzone_name() — most reliable, function-local import so
+#         the module loads fine even when tzlocal is absent.
+#       • /etc/localtime symlink on macOS/Linux (readlink → strip up to zoneinfo/).
+#       • time.tzname heuristic on Windows (imprecise but better than a constant).
+#   (c) None — tells the caller to OMIT timezone_id entirely so Playwright/Chrome
+#       inherits the real OS timezone natively; still correct, never the wrong
+#       constant.
+#
+# Philosophy (hide-in-plain-sight): every instance matches ITS OWN real machine.
+# Do NOT normalise to any shared constant — a tz↔IP↔OS mismatch is a detector
+# signal.
+def _resolve_timezone_id() -> "str | None":
+    """Return IANA tz string for Playwright, or None (omit kwarg → native OS tz).
+
+    Never raises — every error path returns None.
+    """
+    # (a) Explicit override env var.
+    override = os.getenv("STEALTH_TIMEZONE_ID", "").strip()
+    if override:
+        logger.debug("_resolve_timezone_id: using STEALTH_TIMEZONE_ID=%r", override)
+        return override
+
+    # (b-1) tzlocal — most reliable cross-platform source.
+    try:
+        import tzlocal  # function-local import; absent on minimal envs
+        tz_name = tzlocal.get_localzone_name()
+        if tz_name and "/" in tz_name:
+            logger.debug("_resolve_timezone_id: tzlocal → %r", tz_name)
+            return tz_name
+    except Exception:
+        pass
+
+    # (b-2) /etc/localtime symlink (macOS / Linux).
+    try:
+        import platform
+        if platform.system() != "Windows":
+            lt = Path("/etc/localtime")
+            if lt.is_symlink():
+                target = os.readlink(str(lt))
+                # Strip everything up to and including "zoneinfo/" to get the IANA name.
+                marker = "zoneinfo/"
+                idx = target.find(marker)
+                if idx != -1:
+                    candidate = target[idx + len(marker):]
+                    if "/" in candidate:
+                        logger.debug(
+                            "_resolve_timezone_id: /etc/localtime → %r", candidate)
+                        return candidate
+    except Exception:
+        pass
+
+    # (b-3) Windows: try the stdlib's time module for a rough IANA approximation.
+    try:
+        import platform
+        if platform.system() == "Windows":
+            import time as _time
+            # time.tzname is like ('Central Standard Time', 'Central Daylight Time').
+            # Map the most common ones; unknown names return None (caller omits kwarg).
+            _WIN_TZ_MAP = {
+                "Eastern Standard Time": "America/New_York",
+                "Eastern Daylight Time": "America/New_York",
+                "Central Standard Time": "America/Chicago",
+                "Central Daylight Time": "America/Chicago",
+                "Mountain Standard Time": "America/Denver",
+                "Mountain Daylight Time": "America/Denver",
+                "Pacific Standard Time": "America/Los_Angeles",
+                "Pacific Daylight Time": "America/Los_Angeles",
+                "UTC": "UTC",
+                "Coordinated Universal Time": "UTC",
+            }
+            for tz_guess in _time.tzname:
+                mapped = _WIN_TZ_MAP.get(tz_guess)
+                if mapped:
+                    logger.debug(
+                        "_resolve_timezone_id: Windows time.tzname=%r → %r",
+                        tz_guess, mapped)
+                    return mapped
+    except Exception:
+        pass
+
+    # (c) Unknown — omit timezone_id so Chrome/Playwright uses the native OS tz.
+    logger.debug("_resolve_timezone_id: could not determine IANA tz — will omit kwarg")
+    return None
+
+
 async def _do_init_session():
     """Initialize browser session globals. Must hold _ensure_session_lock."""
     global _page, _context, _pool, _pa, _adapter
     os.environ.setdefault("BROWSER_VISIBLE", "1")
 
-    from anti_detection.browser_pool import BrowserPool, _REAL_CHROME_LOCAL, STEALTH_PERSISTENT
+    from anti_detection.browser_pool import (
+        BrowserPool, _REAL_CHROME_LOCAL, STEALTH_PERSISTENT,
+        _cookie_count_from_snapshot, _choose_cookie_snapshot,
+        ensure_warm_google_session, _resolve_profile_dir,
+    )
+
+    # ── WP-1: Warm-preflight (opt-in, mode-aware, flag-OFF = byte-identical) ──
+    # When ENTERJOBS_WARM_PREFLIGHT is set, ensure the Chrome profile is signed
+    # in to Google BEFORE we call create_persistent_context.  This sidesteps the
+    # security wall (logs in first, un-attached) rather than fighting it mid-run.
+    #
+    # Mode key: ENTERJOBS_ATTENDED (same signal apply-core.md uses).
+    #   ATTENDED + COLD profile → fire the clean-Chrome handoff so the run starts
+    #                             warm; the _handoff_pinned_profile_dir pin is set
+    #                             so the upcoming create_persistent_context re-uses
+    #                             the now-authed dir.
+    #   UNATTENDED + COLD profile → return needs-human/skip; never spawn a window
+    #                             that would hang forever.
+    #   SIGNED-IN already → {warm: True} immediately (no spawn, no delay).
+    #   FLAG OFF (default) → {warm: True} immediately (zero I/O, byte-identical).
+    _wp_flag = os.getenv("ENTERJOBS_WARM_PREFLIGHT", "").strip()
+    if _wp_flag and _wp_flag.lower() not in ("0", "false", "no", "off"):
+        _wp_attended = (
+            os.getenv("ENTERJOBS_ATTENDED", "1") not in ("0", "false", "False")
+        )
+        _wp_profile_dir = _resolve_profile_dir()
+        _wp_result = ensure_warm_google_session(
+            _wp_profile_dir,
+            attended=_wp_attended,
+        )
+        if not _wp_result.get("warm"):
+            _wp_reason = _wp_result.get("reason", "unknown")
+            logger.warning(
+                "WP-1: preflight returned warm=False (reason=%s) — "
+                "proceeding cold (wall may fire mid-run)", _wp_reason,
+            )
+        else:
+            _wp_action = _wp_result.get("action")
+            logger.info(
+                "WP-1: preflight warm=True%s",
+                f" (action={_wp_action})" if _wp_action else " (already signed in)",
+            )
+    # ── End WP-1 ──────────────────────────────────────────────────────────────
+
     _pool = await BrowserPool.get()
 
     # Fingerprint lifecycle:
@@ -1151,12 +2284,169 @@ async def _do_init_session():
                     (fp.get("user_agent") or "?")[:40])
     _current_fingerprint = fp
 
-    _context = await _pool.create_persistent_context(
+    # B5/6-b: resolve OS timezone before opening the context so the browser's
+    # Date/Intl APIs match the real machine — not the hardcoded "America/Chicago"
+    # default in browser_pool.  If resolution fails, omit the kwarg entirely so
+    # Playwright inherits the native OS timezone (still correct; never the wrong
+    # constant).
+    _tz_id = _resolve_timezone_id()
+    _ctx_kwargs: dict = dict(
         user_agent=fp.get("user_agent"),
         viewport=fp.get("viewport"),
         locale=fp.get("locale", "en-US"),
         device_scale_factor=fp.get("device_scale_factor"),
     )
+    if _tz_id is not None:
+        _ctx_kwargs["timezone_id"] = _tz_id
+
+    # CB3 — Reconnect-first rung (bugs 2/3/11, B-cdp).
+    # When ENTERJOBS_CDP_SURVIVE=1 AND ENTERJOBS_CDP_ENDPOINT_FILE exists AND is
+    # reachable, reattach to the surviving Chrome from the previous round via CDP
+    # BEFORE falling through to a fresh launch.  This keeps login cookies alive
+    # across round boundaries without requiring a new Chrome process each time.
+    #
+    # Reachability probe: read the endpoint JSON, attempt connect_over_cdp.
+    # On ANY failure (stale file, dead Chrome, refused socket, bad JSON):
+    #   (a) DELETE the stale endpoint file so CB1 writes a fresh one on the
+    #       coming launch, (b) fall through to _pool.create_persistent_context()
+    #       (the normal launch path).
+    # Default OFF (ENTERJOBS_CDP_SURVIVE unset) → path is byte-identical to
+    # pre-CB3 behaviour; the entire block is skipped.
+    global _cdp_session_is_reconnect
+    _cdp_session_is_reconnect = False  # reset each init
+
+    _cdp_survive_on = (
+        os.getenv("ENTERJOBS_CDP_SURVIVE", "").strip().lower() in ("1", "true", "yes", "on")
+    )
+    _cdp_ep_file = os.getenv("ENTERJOBS_CDP_ENDPOINT_FILE", "").strip()
+    if _cdp_survive_on and _cdp_ep_file and os.path.isfile(_cdp_ep_file):
+        _cb3_ws_endpoint: "str | None" = None
+        try:
+            import json as _cb3_json
+            with open(_cdp_ep_file, "r", encoding="utf-8") as _cb3_f:
+                _cb3_payload = _cb3_json.loads(_cb3_f.read())
+            _cb3_ws_endpoint = (_cb3_payload.get("ws_endpoint") or "").strip() or None
+        except Exception as _cb3_read_err:
+            logger.warning(
+                "CB3: could not read CDP endpoint file %s (%s) — "
+                "deleting stale file, falling through to fresh launch",
+                _cdp_ep_file, _cb3_read_err,
+            )
+            try:
+                os.remove(_cdp_ep_file)
+            except OSError:
+                pass
+
+        if _cb3_ws_endpoint:
+            try:
+                logger.info(
+                    "CB3: ENTERJOBS_CDP_SURVIVE=1, endpoint file present — "
+                    "attempting reconnect via %s", _cb3_ws_endpoint,
+                )
+                _context = await _pool.connect_persistent_over_cdp(_cb3_ws_endpoint)
+                _cdp_session_is_reconnect = True
+                logger.info(
+                    "CB3: CDP reconnect succeeded — this round reuses the surviving "
+                    "Chrome; skip fresh launch; close_browser will NOT kill the process"
+                )
+            except Exception as _cb3_conn_err:
+                # Stale endpoint (Chrome died, port recycled, etc.) — clean up and
+                # fall through to a normal launch so CB1 publishes a fresh endpoint.
+                logger.warning(
+                    "CB3: CDP reconnect failed (%s: %s) — deleting stale endpoint "
+                    "file and falling through to fresh launch",
+                    type(_cb3_conn_err).__name__, _cb3_conn_err,
+                )
+                try:
+                    os.remove(_cdp_ep_file)
+                except OSError:
+                    pass
+                _context = None  # ensure we fall through below
+
+    if _context is None:
+        _context = await _pool.create_persistent_context(**_ctx_kwargs)
+
+    # BS-3: Cookie continuity into fresh/fallback profiles.
+    # If the pool fell back to a throwaway temp profile (live-locked or pool
+    # exhausted), the active dir has zero cookies while the origin dir may
+    # carry a rich snapshot from a prior logged-in session.  Import only when
+    # the active profile's snapshot is thin/missing — never clobber a richer
+    # live profile.  Snapshot WRITE paths are intentionally left unchanged.
+    if STEALTH_PERSISTENT:
+        _bs3_origin_dir = _pool.origin_profile_dir  # None when no fallback occurred
+        if _bs3_origin_dir is not None:
+            _bs3_active_dir = _pool._persistent_profile_dir
+            _bs3_active_snap = (
+                Path(_bs3_active_dir) / "cookies_snapshot.json"
+                if _bs3_active_dir else None
+            )
+            _bs3_origin_snap = Path(_bs3_origin_dir) / "cookies_snapshot.json"
+            _bs3_active_n = (
+                _cookie_count_from_snapshot(_bs3_active_snap)
+                if _bs3_active_snap else 0
+            )
+            _bs3_origin_n = _cookie_count_from_snapshot(_bs3_origin_snap)
+            _bs3_import = _choose_cookie_snapshot(
+                _bs3_active_n, _bs3_origin_n, str(_bs3_origin_snap)
+            )
+            if _bs3_import:
+                _bs3_imported = await _restore_cookies_from_disk(path=_bs3_import)
+                logger.info(
+                    "BS-3: seeded fallback profile %s with %d cookies from origin "
+                    "%s (active_snap=%d, origin_snap=%d)",
+                    _bs3_active_dir, _bs3_imported, _bs3_origin_dir,
+                    _bs3_active_n, _bs3_origin_n,
+                )
+            else:
+                logger.debug(
+                    "BS-3: no cookie import (active=%d, origin=%d, origin_dir=%s)",
+                    _bs3_active_n, _bs3_origin_n, _bs3_origin_dir,
+                )
+
+    # K3: Login-Data import at launch — seed the active profile from the shared
+    # store so it comes up pre-loaded with saved credentials.
+    # Gate: provenance == 'real' only (real<->bundled key mismatch corrupts Login Data).
+    # Eventual propagation: import here (at launch), never into a running profile.
+    # Backup-first is handled inside import_into_profile().
+    try:
+        import os as _k3_os
+        import mcp_server.login_data_store as _k3_lds
+        _k3_provenance: str = ""
+        if _pool is not None:
+            try:
+                _k3_provenance = getattr(_pool, "_launch_provenance", "") or ""
+            except Exception:
+                pass
+        if _k3_lds.provenance_ok(_k3_provenance):
+            _k3_active_dir: "str | None" = None
+            if _pool is not None:
+                try:
+                    _k3_active_dir = getattr(_pool, "_persistent_profile_dir", None)
+                except Exception:
+                    pass
+            if not _k3_active_dir:
+                _k3_active_dir = str(_ACTIVE_PROFILE_DIR)
+            _k3_active_login_data = _k3_os.path.join(_k3_active_dir, "Default", "Login Data")
+            _k3_shared_db = _k3_os.environ.get("ENTERJOBS_LOGIN_SHARED_DB", "").strip()
+            if not _k3_shared_db:
+                _k3_shared_db = str(_SESSION_CACHE_DIR / "login_data_shared.db")
+            if _k3_os.path.isfile(_k3_shared_db):
+                _k3_lds.import_into_profile(_k3_shared_db, _k3_active_login_data)
+                logger.info(
+                    "K3: imported shared Login Data %s → %s (provenance=%r)",
+                    _k3_shared_db, _k3_active_login_data, _k3_provenance,
+                )
+            else:
+                logger.debug(
+                    "K3: shared Login Data not yet populated (%s) — skipping import",
+                    _k3_shared_db,
+                )
+        else:
+            logger.debug(
+                "K3: skipping Login Data import (provenance=%r != 'real')", _k3_provenance
+            )
+    except Exception as _k3_e:
+        logger.warning("K3: launch Login Data import failed: %s", _k3_e)
 
     # Passive new-tab listener — logs when a new tab opens so Claude
     # knows to call list_tabs() + switch_to_tab(index). No auto-switch.
@@ -1180,15 +2470,45 @@ async def _do_init_session():
                 asyncio.create_task(_enable_main_world_stealth(new_page))
         except Exception:
             pass
+        # SB-T2-01: arm opt-in heavy-3rd-party request blocking on this new tab
+        # (no-op unless REQUEST_BLOCKING=1).
+        if _REQUEST_BLOCKING:
+            try:
+                loop = asyncio.get_event_loop()
+                if loop.is_running():
+                    asyncio.create_task(_install_request_blocking(new_page))
+            except Exception:
+                pass
+        # SB-T2-02: cap + WARN only — NEVER auto-close a tab (it may hold a pending
+        # download, element-registry state, or an active application).
+        _ntabs = len(_context.pages)
+        if _ntabs > _MAX_PAGES_PER_CONTEXT:
+            logger.warning(
+                "Open tabs (%d) exceed MAX_PAGES_PER_CONTEXT=%d — each open tab "
+                "carries real per-tab RAM. NOT auto-closing (a background tab may "
+                "hold a pending download / active application); close unused tabs "
+                "manually (close_tab) to reclaim memory.",
+                _ntabs, _MAX_PAGES_PER_CONTEXT,
+            )
         logger.info(
             "New tab opened: url=%r (total tabs=%d). "
             "Call list_tabs() + switch_to_tab(index) to activate.",
             new_page.url, len(_context.pages),
         )
         # Fix-16: buffer this event so snapshot_page can surface it in new_tabs.
+        # W3P1b AUGMENT: ALSO push into the P0 _EventLedger so SideEffectMiddleware
+        # can surface it.  The Fix-16 _pending_tab_events lane is preserved intact;
+        # the ledger feed is purely additive.
         # Use a non-blocking async task to fetch title (sync listener, async runtime).
         idx = len(_context.pages) - 1
         new_url = new_page.url
+        # W3P1b: capture active-page URL before the new tab to detect focus_changed.
+        _prev_active_url: str = ""
+        try:
+            if _page is not None:
+                _prev_active_url = _page.url or ""
+        except Exception:
+            pass
 
         async def _fetch_and_buffer():
             global _pending_tab_events
@@ -1196,17 +2516,96 @@ async def _do_init_session():
                 title = await new_page.title()
             except Exception:
                 title = ""
+            # Fix-16 lane (PRESERVED — do not remove):
             _pending_tab_events.append({"index": idx, "url": new_url, "title": title})
+            # W3P1b: push new_tab event into the ledger so SideEffectMiddleware
+            # can surface it under the action that opened this tab.
+            try:
+                _ledger.record(
+                    "new_tab",
+                    index=idx,
+                    url=new_url,
+                    title=title,
+                )
+            except Exception:
+                pass
+            # W3P1b: emit focus_changed when the active page differs from the
+            # new tab (i.e., the tool that triggered the new tab didn't switch to
+            # it automatically — the old tab still has focus).
+            try:
+                _active_url_after: str = ""
+                if _page is not None:
+                    _active_url_after = _page.url or ""
+                if _active_url_after != new_url:
+                    # Focus did not follow the new tab.
+                    _ledger.record(
+                        "focus_changed",
+                        active_url=_active_url_after,
+                        new_tab_url=new_url,
+                        focus_on_new_tab=False,
+                    )
+                else:
+                    _ledger.record(
+                        "focus_changed",
+                        active_url=new_url,
+                        new_tab_url=new_url,
+                        focus_on_new_tab=True,
+                    )
+            except Exception:
+                pass
 
         try:
             loop = asyncio.get_event_loop()
             if loop.is_running():
                 asyncio.create_task(_fetch_and_buffer())
         except Exception:
-            # If no running loop, store without title
+            # If no running loop, store without title (Fix-16 preserved):
             _pending_tab_events.append({"index": idx, "url": new_url, "title": ""})
+            # W3P1b: best-effort ledger push when no event loop is available.
+            try:
+                _ledger.record("new_tab", index=idx, url=new_url, title="")
+            except Exception:
+                pass
 
     _context.on("page", _on_new_page)
+
+    # W3P1b: wire the P1a pool sink into the P0 _EventLedger.
+    # Done ONCE per session init (and on CDP reconnect, which re-runs this same
+    # function) so every context the pool owns — freshly launched OR re-attached
+    # via CDP — pushes new_tab/dialog/download events into the ledger.
+    # Default-OFF safe: _pool._side_effect_sink is None by default; setting it
+    # to _ledger.record only activates the path inside _attach_side_effect_listeners
+    # (which checks `if sink is None: return`).  When _SIDE_EFFECTS_ON is False
+    # the ledger accumulates events but SideEffectMiddleware's fast-path never
+    # drains them, so behaviour is byte-identical to pre-P1b.
+    try:
+        if _pool is not None:
+            # W3P1b FIX: the pool calls sink(event) where event is a single
+            # positional dict (browser_pool.py lines 1470/1484/1497).
+            # _ledger.record(kind: str, **kwargs) expects the kind as a str
+            # first-arg.  Assigning _ledger.record directly would bind the whole
+            # dict to `kind`, yielding {'kind': <dict>, 'action_seq': N}.
+            # Adapter: unpack the dict so record() receives (kind, **rest).
+            def _pool_sink_adapter(ev: dict) -> None:
+                _ledger.record(
+                    ev.get("kind", "unknown"),
+                    **{k: v for k, v in ev.items() if k != "kind"},
+                )
+
+            _pool._side_effect_sink = _pool_sink_adapter
+            # Also (re-)attach the pool's standing listeners on the live context
+            # so the sink sees dialog + download events from THIS context object.
+            # _attach_side_effect_listeners is idempotent (adds listeners but a
+            # duplicate page/dialog/download listener is harmless in Playwright).
+            _pool._attach_side_effect_listeners(_context)
+            logger.debug(
+                "W3P1b: pool._side_effect_sink wired via adapter to _ledger.record "
+                "(new_tab/dialog/download events will flow into the EventLedger "
+                "with correct kind:str shape)"
+            )
+    except Exception as _p1b_e:
+        # Never let this block a session init.
+        logger.warning("W3P1b: could not wire pool sink to ledger: %s", _p1b_e)
 
     # Persist downloads: copy each finished download out of Patchright's interim
     # store into STEALTH_DOWNLOAD_DIR before the temp dir is wiped on close.
@@ -1302,15 +2701,27 @@ async def _do_init_session():
     # name instead of the real filename. It is now attached per-page: to every
     # new tab in _on_new_page() above, and to the initial page just below.
 
-    # Persistent profile may have natively restored prior tabs
-    # (--restore-last-session) and launch_persistent_context always opens with at
+    # Persistent profile preserves prior tab URLs across launches (via cookie
+    # snapshots + profile state) and launch_persistent_context always opens with at
     # least one page. Reuse a restored/initial page instead of opening a duplicate
     # blank tab; only open a fresh page when the context has none (ephemeral path).
     if STEALTH_PERSISTENT and _context.pages:
         _page = _context.pages[-1]
+        _page.set_default_timeout(30_000)
+        # FB16-TABS: SPAWN-ONLY blank-tab hygiene. launch_persistent_context always
+        # opens one initial about:blank page; the profile's saved session may also
+        # surface prior tabs on top of (or instead of) that blank — so a fresh spawn
+        # can accumulate surplus about:blank tabs. Close the surplus blanks here,
+        # BEFORE the download-handler attach loop below (closed pages must not keep
+        # handlers; every survivor gets one). This runs ONLY on this fresh-launch
+        # path — reconnect_browser's alive no-op branch never reaches _do_init_session,
+        # and the ephemeral restart-restore flow (non-persistent, re-opens saved tabs
+        # manually) takes the else-branch below. Cookie snapshots and
+        # _mark_profile_clean are untouched: restore-with-prior-tabs is DESIRED.
+        await _post_launch_blank_tab_hygiene()
     else:
         _page = await _context.new_page()
-    _page.set_default_timeout(30_000)
+        _page.set_default_timeout(30_000)
     # Save downloads under their real filename. `download` is a PER-PAGE event,
     # so attach the handler to EVERY currently-open page — including tabs the
     # persistent profile restored natively on launch (Gmail/LinkedIn/etc.). A
@@ -1335,6 +2746,29 @@ async def _do_init_session():
             await _enable_main_world_stealth(_p)
         except Exception:
             pass
+        # SB-T2-01: arm opt-in heavy-3rd-party request blocking (no-op unless
+        # REQUEST_BLOCKING=1 → then NO route() registered → no Fetch.enable tell).
+        try:
+            await _install_request_blocking(_p)
+        except Exception:
+            pass
+
+    # W3P4: Wire the passive request counter on the ACTIVE page only (not every
+    # open tab — the counter tracks actions on the focused page).  Only wired
+    # when _SIDE_EFFECTS_ON so the listener is truly zero-cost when the flag is
+    # off.  Uses _req_counter_wired to stay idempotent across CDP reconnects
+    # (which re-run _do_init_session on the same live page object).
+    global _req_counter_wired
+    if _SIDE_EFFECTS_ON and _page is not None and not _req_counter_wired:
+        try:
+            _page.on("request", _req_counter_handler)
+            _req_counter_wired = True
+            logger.debug(
+                "W3P4: passive request counter wired on page 'request' event "
+                "(ambient no_request_fired detection; flag-gated)"
+            )
+        except Exception as _p4_e:
+            logger.warning("W3P4: could not wire request counter: %s", _p4_e)
 
     # Browser-level CDP download listener — the reliable path for record + clipboard
     # (catches Gmail attachment downloads the per-page event misses). Runs once per
@@ -1358,7 +2792,7 @@ async def _do_init_session():
     _pa = PageAwareness(_page)
 
     global _snap_cache, _element_registry, _region_detector, _snap_counter, _text_cache
-    global _pending_tab_events
+    global _pending_tab_events, _wall_prior_page_type
     from applicator.page_map import PageElementRegistry, RegionDetector
     _snap_cache = None
     _element_registry = PageElementRegistry()
@@ -1366,6 +2800,7 @@ async def _do_init_session():
     _snap_counter = 0
     _text_cache = {}
     _pending_tab_events = []  # Fix-16: reset on new session
+    _wall_prior_page_type = None  # B4: reset shadow classifier prior-state on (re)launch
     logger.info("Brick E: PageElementRegistry + RegionDetector initialized; Brick F: _text_cache initialized")
 
     # Tier 1: Set hCaptcha accessibility cookie (auto-pass on some sites)
@@ -1373,6 +2808,8 @@ async def _do_init_session():
         {"name": "hc_accessibility", "value": "1",
          "domain": ".hcaptcha.com", "path": "/"}
     ])
+    # PL-6: log bridge startup so a crash before any tool call shows up on disk
+    _sample_health("bridge_startup", {"log": str(_BRIDGE_LOG_PATH or "none")})
 
 
 async def _do_navigate_session(url: str):
@@ -1384,7 +2821,7 @@ async def _do_navigate_session(url: str):
     cookie_file = _data_dir() / "captcha_cookies" / f"{domain}.json"
     if cookie_file.exists():
         try:
-            saved_cookies = json.loads(cookie_file.read_text())
+            saved_cookies = json.loads(cookie_file.read_text(encoding="utf-8"))
             await _context.add_cookies(saved_cookies)
         except Exception:
             pass
@@ -1473,7 +2910,7 @@ async def _save_captcha_cookies():
         cookie_dir.mkdir(exist_ok=True)
         cookies = await _context.cookies()
         cookie_file = cookie_dir / f"{domain}.json"
-        cookie_file.write_text(json.dumps(cookies, indent=2))
+        cookie_file.write_text(json.dumps(cookies, indent=2), encoding="utf-8")
     except Exception:
         pass
 
@@ -1486,7 +2923,61 @@ async def _save_captcha_cookies():
 @measure_tool
 async def stealth_navigate(url: str) -> dict:
     """Navigate to URL using anti-detection browser (Patchright + stealth).
-    Returns: {url, title, page_type, input_count, button_count, chrome_dialogs?}"""
+    Returns: {url, title, page_type, input_count, button_count, chrome_dialogs?}
+
+    P3c — organic default routing:
+    When STEALTH_ORGANIC_NAV=1 (the default), NEW cross-site destinations are
+    routed through organic_navigate (Google search → genuine click-through →
+    correct cross-site Referer + Sec-Fetch-Site:cross-site headers reaching the
+    destination).  Same-site navigations — where the current page's hostname
+    already matches the destination hostname — stay DIRECT (no round-trip search
+    for same-site continuations, form submissions, or ATS pagination).  If the
+    browser is not yet initialised the first navigate is also always DIRECT
+    (there is no "current page" to compare against, and a cold session has no
+    organic context to benefit from).  On ANY organic failure the existing
+    direct-goto behaviour is preserved as the fallback so nothing that worked
+    before this change can break.  Set STEALTH_ORGANIC_NAV=0 to disable globally.
+    """
+    # P3c: determine whether to use the organic path.
+    # Conditions for DIRECT (same as pre-P3c behaviour):
+    #   1. Guard disabled (STEALTH_ORGANIC_NAV=0)
+    #   2. Session not yet initialised (_page is None) — cold start, no context
+    #   3. Destination host == current page host (same-site continuation)
+    use_organic = False
+    if _ORGANIC_NAV_DEFAULT and _page is not None:
+        try:
+            from urllib.parse import urlparse as _up
+            dest_host = _up(url).hostname or ""
+            curr_host = _up(_page.url or "").hostname or ""
+            # Strip leading "www." for comparison so www.foo.com == foo.com
+            def _strip_www(h: str) -> str:
+                return h[4:] if h.startswith("www.") else h
+            use_organic = bool(dest_host) and (
+                _strip_www(dest_host) != _strip_www(curr_host)
+            )
+        except Exception:
+            use_organic = False  # any parse error → stay direct
+
+    if use_organic:
+        try:
+            result = await organic_navigate(url)
+            # organic_navigate already returns the full snap dict; add a routing
+            # marker for observability and strip the organic-specific fields that
+            # pre-P3c callers don't expect (they only needed url/title/…).
+            # We keep the extra keys so callers that DO inspect them still work.
+            notice = await _chrome_dialog_notice()
+            if notice and isinstance(result, dict):
+                result["chrome_dialogs"] = notice
+            return result
+        except Exception as _org_err:
+            # Organic path raised unexpectedly — fall through to direct nav.
+            logger.warning(
+                "stealth_navigate: organic path raised, falling back to direct goto for %s (%s)",
+                url, str(_org_err)[:200],
+            )
+            # Fall through to the direct path below.
+
+    # Direct path (pre-P3c behaviour, always preserved as fallback).
     await _ensure_session(url)
     snap = await _pa.snapshot()
     out = {
@@ -1663,14 +3154,16 @@ async def snapshot_page(since_last: bool = False, scope: str = "page") -> dict:
     - missing is_topmost -> true
     - missing region z_index -> 0
     """
-    err = _require_alive_browser()
+    err = await _require_alive_browser()
     if err:
         return err
 
     # ── LEGACY PATH (rollback) ───────────────────────────────────────────────
     if not _SNAPSHOT_V2:
         snap = await _pa.snapshot()
-        return {
+        _legacy_page_text = getattr(snap, "page_text", None) or ""
+        _legacy_url = getattr(snap, "url", "") or ""
+        _legacy_result: dict = {
             "url": snap.url,
             "title": snap.title,
             "page_type": snap.page_type,
@@ -1682,6 +3175,14 @@ async def snapshot_page(since_last: bool = False, scope: str = "page") -> dict:
             "modals": snap.modals,
             "captcha": snap.captcha,
         }
+        # U2: Google-wall circuit-breaker — additive key, preserves all existing fields.
+        _wall = _detect_security_wall(_legacy_page_text, _legacy_url)
+        if _wall:
+            _legacy_result["security_wall"] = _wall
+            _sample_health("sso_wall", {"url": _legacy_url, "signature": _wall.get("signature", "")})
+        global _wall_prior_page_type
+        _wall_prior_page_type = snap.page_type if snap is not None else None
+        return _legacy_result
 
     # ── V2 PATH ──────────────────────────────────────────────────────────────
     global _snap_cache, _element_registry, _region_detector, _snap_counter
@@ -2047,6 +3548,39 @@ async def snapshot_page(since_last: bool = False, scope: str = "page") -> dict:
     notice = await _chrome_dialog_notice()
     if notice:
         response["chrome_dialogs"] = notice
+
+    # U2: Google-wall circuit-breaker — additive key, AFTER page_type is computed.
+    # First probe with the page title (cheap, no extra evaluate).  If the host is a
+    # Google sign-in domain, do a lightweight innerText fetch (≤2000 chars) to catch
+    # body-level wall text.  Scoped to sign-in hosts so it never adds latency on
+    # normal job-posting pages.
+    _v2_url = snap.url or ""
+    _v2_text = snap.title or ""
+    try:
+        from urllib.parse import urlparse as _urlparse
+        _v2_host = _urlparse(_v2_url).netloc.lower().lstrip("www.")
+    except Exception:
+        _v2_host = ""
+    _is_signin_host = any(
+        _v2_host == s or _v2_host.endswith("." + s)
+        for s in _GOOGLE_SIGNIN_HOST_SUFFIXES
+    )
+    if _is_signin_host and _page is not None:
+        try:
+            _body_text = await _page.evaluate(
+                "() => (document.body ? document.body.innerText : '').substring(0, 2000)"
+            )
+            _v2_text = (_v2_text + " " + (_body_text or "")).strip()
+        except Exception:
+            pass  # best-effort; fall back to title-only text
+    _wall = _detect_security_wall(_v2_text, _v2_url)
+    if _wall:
+        response["security_wall"] = _wall
+        _sample_health("sso_wall", {"url": _v2_url, "signature": _wall.get("signature", "")})
+
+    # Track the prior page_type (used by the legacy wall path above).
+    _wall_prior_page_type = snap.page_type if snap is not None else None
+
     return response
 
 
@@ -2090,6 +3624,12 @@ async def list_downloads(clear: bool = False) -> dict:
     Returns: {download_dir, count, downloads: [{filename, path, url, ts}]}
     """
     global _downloads
+    # SB-02: bound the append-only in-memory download log. The cap is far above any
+    # realistic single-session download count, so the returned list is unchanged in
+    # practice; it only trims the very oldest rows to prevent unbounded heap creep on
+    # a pathologically long session. (Files on disk are untouched.)
+    if len(_downloads) > _DOWNLOADS_CAP:
+        _downloads = _downloads[-_DOWNLOADS_CAP:]
     downloads_copy = list(_downloads)
     if clear:
         _downloads = []
@@ -2098,6 +3638,70 @@ async def list_downloads(clear: bool = False) -> dict:
         "count": len(downloads_copy),
         "downloads": downloads_copy,
     }
+
+
+def _open_in_previewer(targets: list, sysname: str, _popen=None, _startfile=None) -> dict:
+    """Open file(s) in the OS previewer. Pure helper (no MCP deps) so it's unit-testable.
+    macOS: Quick Look (qlmanage -p) previews multiple files in one panel; falls back to `open`.
+    Linux: xdg-open. Windows: os.startfile. Returns {opened, method, errors}."""
+    import subprocess
+    popen = _popen or subprocess.Popen
+    errors = []
+    if not targets:
+        return {"opened": [], "method": None, "errors": ["no readable file"]}
+    try:
+        if sysname == "Darwin":
+            method = "qlmanage"
+            try:
+                popen(["qlmanage", "-p", *targets],
+                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except FileNotFoundError:
+                method = "open"
+                for t in targets:
+                    popen(["open", t])
+            return {"opened": targets, "method": method, "errors": errors}
+        if sysname == "Linux":
+            for t in targets:
+                popen(["xdg-open", t], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return {"opened": targets, "method": "xdg-open", "errors": errors}
+        if sysname == "Windows":
+            sf = _startfile or getattr(os, "startfile", None)
+            if sf is None:
+                return {"opened": [], "method": None, "errors": ["os.startfile unavailable"]}
+            for t in targets:
+                sf(t)
+            return {"opened": targets, "method": "startfile", "errors": errors}
+        return {"opened": [], "method": None, "errors": [f"unsupported platform: {sysname}"]}
+    except Exception as e:  # never raise into the MCP layer
+        errors.append(f"{type(e).__name__}: {e}")
+        return {"opened": [], "method": None, "errors": errors}
+
+
+@mcp.tool()
+@measure_tool
+async def show_file_preview(file_path: str, compare_with: str = "", title: str = "") -> dict:
+    """Open a file (e.g. a generated résumé PDF/HTML) in the OS previewer so the USER can SEE
+    it — and optionally a second file beside it for a side-by-side compare (baseline vs theirs).
+    Runs on the user's machine (the desktop sidecar) so no in-process GUI is needed: macOS uses
+    Quick Look (both files in one arrow-key panel), Linux xdg-open, Windows the default app.
+    Returns: {opened: [absolute paths], method, platform, title, errors: [...]}.
+    """
+    import platform as _platform
+    targets, errors = [], []
+    for p in (file_path, compare_with):
+        if not p:
+            continue
+        rp = Path(p).expanduser()
+        if rp.exists() and rp.is_file():
+            targets.append(str(rp.resolve()))
+        else:
+            errors.append(f"not found: {p}")
+    sysname = _platform.system()
+    res = _open_in_previewer(targets, sysname)
+    res["platform"] = sysname
+    res["title"] = title
+    res["errors"] = errors + res.get("errors", [])
+    return res
 
 
 @mcp.tool()
@@ -2128,12 +3732,14 @@ async def switch_to_tab(index: int) -> dict:
     _pa = PageAwareness(_page)
     # Rebuild Brick E per-tab state — registry + detector are tab-scoped
     global _snap_cache, _element_registry, _region_detector, _snap_counter, _text_cache
+    global _wall_prior_page_type
     from applicator.page_map import PageElementRegistry, RegionDetector
     _snap_cache = None
     _element_registry = PageElementRegistry()
     _region_detector = RegionDetector()
     _snap_counter = 0
     _text_cache = {}   # Brick F: text cache is tab-scoped
+    _wall_prior_page_type = None  # B4: reset shadow classifier prior-state on tab switch
     # Re-select ATS adapter for the new URL (may be a different domain)
     try:
         from applicator.form_adapters import get_adapter
@@ -2232,7 +3838,7 @@ async def close_tab(index: int) -> dict:
 async def find_and_click_apply() -> dict:
     """Find the best Apply button and click it. Verifies modal/page opened.
     Returns: {clicked, button_text, modal_opened, new_input_count}"""
-    err = _require_alive_browser()
+    err = await _require_alive_browser()
     if err:
         return err
 
@@ -2245,9 +3851,20 @@ async def find_and_click_apply() -> dict:
     snap = await _pa.snapshot()
 
     if snap.page_type == "auth":
+        # PL-6: SSO/login-wall hit — sample health so the state is captured on disk
+        _sample_health("sso_wall", {"url": snap.url or _last_url or "unknown"})
         return {"clicked": True, "button_text": btn["text"],
                 "modal_opened": False, "new_input_count": 0,
                 "error": "Landed on auth/login page"}
+
+    # V5: capture current page URL at the success moment of find_and_click_apply.
+    try:
+        if _page is not None:
+            _url_now = _page.url or ""
+            if _url_now:
+                _v5_flow_urls.add(_url_now)
+    except Exception:
+        pass
 
     return {
         "clicked": True,
@@ -2410,7 +4027,7 @@ async def fill_field(selector: str, value: str, use_autocomplete: bool = False, 
     Returns: {filled, final_value, via, persisted, corrected?, error?}
     `via` indicates which tier succeeded; `persisted` is the honest did-it-stick flag.
     """
-    err = _require_alive_browser()
+    err = await _require_alive_browser()
     if err:
         return err
     from applicator.human_behavior import human_fill_field, human_fill_field_with_autocomplete, human_keyboard_type
@@ -2422,6 +4039,9 @@ async def fill_field(selector: str, value: str, use_autocomplete: bool = False, 
     # so callers can detect the lying-success case. `wiped_siblings` is kept as
     # `[]` here intentionally — fill_field has no prior snapshot to diff against;
     # cascade-aware behavior lives in pick_from_dropdown / pick_and_refill_cascade.
+    # W3P2: run field-revert diff BEFORE this write (detect prior silently-reverted fields).
+    await _diff_tracked_fields()
+
     if use_autocomplete and _pa:
         try:
             await human_fill_field_with_autocomplete(_page, selector, value, _pa)
@@ -2433,6 +4053,8 @@ async def fill_field(selector: str, value: str, use_autocomplete: bool = False, 
                 or value.lower() in final.lower()
                 or final.lower() in value.lower()
             )
+            if persisted:
+                _field_registry.register(selector, final)  # W3P2: track persisted write
             return {
                 "filled": True,
                 "final_value": final,
@@ -2477,9 +4099,11 @@ async def fill_field(selector: str, value: str, use_autocomplete: bool = False, 
         # Verify value actually landed (focus traps can silently clear it)
         if value == "" or final == value or (len(value) >= 5 and final.startswith(value[:5])):
             if not commit:
+                _field_registry.register(selector, final)  # W3P2: track
                 return {"filled": True, "final_value": final, "via": via, "persisted": _value_persisted(final, value)}
             cv = await _commit_and_verify(selector, value)
             if cv["persisted"]:
+                _field_registry.register(selector, cv["final_value"])  # W3P2: track persisted write
                 return {"filled": True, "final_value": cv["final_value"], "via": via,
                         "persisted": True, "corrected": cv["corrected"]}
             # Wrote but reverted on blur — escalate to the native-setter tier.
@@ -2518,10 +4142,12 @@ async def fill_field(selector: str, value: str, use_autocomplete: bool = False, 
             match = (final == value or value.startswith(final) or final.startswith(value))
         if match:
             if not commit:
+                _field_registry.register(selector, final)  # W3P2: track
                 return {"filled": True, "final_value": final, "via": "tier2_js_native_setter",
                         "persisted": _value_persisted(final, value)}
             cv = await _commit_and_verify(selector, value)
             if cv["persisted"]:
+                _field_registry.register(selector, cv["final_value"])  # W3P2: track persisted write
                 return {"filled": True, "final_value": cv["final_value"], "via": "tier2_js_native_setter",
                         "persisted": True, "corrected": cv["corrected"]}
             tier2_err = f"not_persisted_after_commit: got '{cv['final_value'][:40]}'"
@@ -2543,11 +4169,14 @@ async def fill_field(selector: str, value: str, use_autocomplete: bool = False, 
         await human_keyboard_type(_page, value)
         final = await _page.locator(selector).first.input_value(timeout=2000)
         if not commit:
+            _field_registry.register(selector, final)  # W3P2: track
             return {"filled": True, "final_value": final, "via": "tier3_keyboard_type",
                     "persisted": _value_persisted(final, value)}
         # Last tier — commit + verify, but return whatever we got with an honest
         # persisted flag (caller climbs the Arsenal ladder only if persisted:false).
         cv = await _commit_and_verify(selector, value)
+        if cv["persisted"]:
+            _field_registry.register(selector, cv["final_value"])  # W3P2: track persisted write
         return {"filled": True, "final_value": cv["final_value"], "via": "tier3_keyboard_type",
                 "persisted": cv["persisted"], "corrected": cv["corrected"]}
     except Exception as e3:
@@ -2586,7 +4215,7 @@ async def click_element(selector: str = "", stable_id: str = "", commit_select: 
         selector = _element_registry.get_current_selector(stable_id)
         if not selector:
             return {"clicked": False, "error": f"stable_id {stable_id!r} not in registry"}
-    err = _require_alive_browser()
+    err = await _require_alive_browser()
     if err:
         return err
     from applicator.human_behavior import human_click
@@ -2601,6 +4230,64 @@ async def click_element(selector: str = "", stable_id: str = "", commit_select: 
 
     # Track the selector actually used (after stable_id resolution above)
     selector_used = selector
+
+    # W3P3: pre-click occlusion / 0-1px hit-test (bug 20).
+    # Default-OFF: skip when ENTERJOBS_SIDE_EFFECTS is unset — byte-identical click path.
+    # When ON: one main-world evaluate (same surface as browser_evaluate/_page.evaluate)
+    # gets the target's center point, calls document.elementFromPoint to find what
+    # would ACTUALLY receive the click, and emits an `occluded` ledger event when:
+    #   • the hit element is a DIFFERENT element (and neither contains the other), OR
+    #   • the target's bounding rect is <=1px wide or <=1px tall (invisible/collapsed).
+    # Warning, not block — the click still proceeds (augment-only).
+    # BEFOREUNLOAD/detached-safe: outer try/except swallows all exceptions silently.
+    if _SIDE_EFFECTS_ON:
+        try:
+            _hit_result = await _page.evaluate(
+                """(sel) => {
+                    try {
+                        var target = document.querySelector(sel);
+                        if (!target) return null;
+                        var r = target.getBoundingClientRect();
+                        var cx = r.left + r.width / 2;
+                        var cy = r.top + r.height / 2;
+                        var w = r.width;
+                        var h = r.height;
+                        var hit = document.elementFromPoint(cx, cy);
+                        var occluded = false;
+                        if (hit && hit !== target) {
+                            occluded = !target.contains(hit) && !hit.contains(target);
+                        }
+                        var actual_tag = hit ? hit.tagName : null;
+                        var actual_id = hit ? (hit.id || null) : null;
+                        var actual_class = hit ? (hit.className || null) : null;
+                        return {
+                            occluded: occluded || (w <= 1) || (h <= 1),
+                            size_zero: (w <= 1) || (h <= 1),
+                            w: w,
+                            h: h,
+                            actual_tag: actual_tag,
+                            actual_id: actual_id,
+                            actual_class: actual_class
+                        };
+                    } catch (e) {
+                        return null;
+                    }
+                }""",
+                selector,
+            )
+            if _hit_result and _hit_result.get("occluded"):
+                _ledger.record(
+                    "occluded",
+                    target=selector,
+                    actual_tag=_hit_result.get("actual_tag"),
+                    actual_id=_hit_result.get("actual_id"),
+                    actual_class=_hit_result.get("actual_class"),
+                    w=_hit_result.get("w"),
+                    h=_hit_result.get("h"),
+                    size_zero=_hit_result.get("size_zero", False),
+                )
+        except Exception:
+            pass  # BEFOREUNLOAD / detached / page-gone — swallow silently
 
     try:
         await human_click(_page, selector)
@@ -2730,7 +4417,7 @@ async def select_option(
     On success: {selected: True, final_value: "<the value actually set>"}
     On failure: {selected: False, error: "<reason>"}
     """
-    err = _require_alive_browser()
+    err = await _require_alive_browser()
     if err:
         return err
 
@@ -2750,6 +4437,9 @@ async def select_option(
         if not selector:
             return {"selected": False, "error": f"stable_id {stable_id!r} not in registry"}
 
+    # W3P2: run field-revert diff BEFORE this mutating action.
+    await _diff_tracked_fields()
+
     try:
         locator = _page.locator(selector)
         # Wait briefly for element to be present
@@ -2762,6 +4452,9 @@ async def select_option(
 
         # result is a list of selected values. Single-select returns one-element list.
         final_value = result[0] if result else ""
+        # W3P2: track the persisted write so future diff passes can detect a revert.
+        if final_value:
+            _field_registry.register(selector, final_value)
         return {"selected": True, "final_value": final_value, "error": None}
     except Exception as e:
         return {"selected": False, "final_value": "", "error": str(e)}
@@ -2794,7 +4487,7 @@ async def pick_from_dropdown(
               final_value, opener_via, all_options, ambiguous_matches,
               wiped_siblings, cleared_during_settle, error}
     """
-    err = _require_alive_browser()
+    err = await _require_alive_browser()
     if err:
         return err
 
@@ -3019,7 +4712,7 @@ async def pick_and_refill_cascade(
       to detect the rare cascade-back case where a refill cleared the
       primary in turn.
     """
-    err = _require_alive_browser()
+    err = await _require_alive_browser()
     if err:
         return err
 
@@ -3159,7 +4852,7 @@ async def click_in_iframe(iframe_selector: str, element_selector: str) -> dict:
     iframe_selector: CSS for the iframe (e.g., "iframe[src*='hcaptcha']")
     element_selector: CSS for the element INSIDE the iframe (e.g., "#checkbox")
     Returns: {clicked, error}"""
-    err = _require_alive_browser()
+    err = await _require_alive_browser()
     if err:
         return err
     try:
@@ -3193,7 +4886,7 @@ async def fill_in_iframe(
 
     Returns: {filled: bool, final_value: str, error: str | None}
     """
-    err = _require_alive_browser()
+    err = await _require_alive_browser()
     if err:
         return err
     from applicator.human_behavior import human_fill_locator
@@ -3226,7 +4919,7 @@ async def select_option_in_iframe(
 
     Provide value OR label (not both). Returns {selected: bool, final_value: str, error}.
     """
-    err = _require_alive_browser()
+    err = await _require_alive_browser()
     if err:
         return err
     if not value and not label:
@@ -3258,7 +4951,7 @@ async def upload_file_in_iframe(
 
     Returns: {uploaded: bool, error: str | None}
     """
-    err = _require_alive_browser()
+    err = await _require_alive_browser()
     if err:
         return err
     try:
@@ -3283,7 +4976,7 @@ async def press_key_in_iframe(
     If element_selector is provided, focus that element first.
     key: Playwright key name (e.g., 'Enter', 'Tab', 'Escape', 'ArrowDown')
     """
-    err = _require_alive_browser()
+    err = await _require_alive_browser()
     if err:
         return err
     try:
@@ -3310,7 +5003,7 @@ async def drag_in_iframe(iframe_selector: str, source_selector: str,
     source_selector: CSS for the element to drag
     target_selector: CSS for the drop target
     Returns: {dragged, error}"""
-    err = _require_alive_browser()
+    err = await _require_alive_browser()
     if err:
         return err
     try:
@@ -3335,7 +5028,7 @@ async def mouse_in_iframe(iframe_selector: str, action: str, x: int, y: int) -> 
     y: Y coordinate relative to the iframe's top-left corner
     For drag: call down → move (1-3 times) → up in sequence.
     Returns: {done, error}"""
-    err = _require_alive_browser()
+    err = await _require_alive_browser()
     if err:
         return err
     try:
@@ -3378,7 +5071,7 @@ async def get_iframe_content(iframe_selector: str) -> dict:
     """Get visible elements inside an iframe for Claude to reason about.
     iframe_selector: CSS for the iframe (e.g., 'iframe[title="hCaptcha challenge"]')
     Returns: {elements: [{tag, className, id, text, draggable, x, y, w, h}], error}"""
-    err = _require_alive_browser()
+    err = await _require_alive_browser()
     if err:
         return err
     try:
@@ -3619,7 +5312,7 @@ async def fill_standard_fields(profile: dict) -> dict:
     """Fill all standard form fields (name, email, phone, LinkedIn, location).
     Uses the ATS adapter cascade (Greenhouse/Lever/Ashby/Vision) plus phone fallback.
     Returns: {filled_count, total_fields}"""
-    err = _require_alive_browser()
+    err = await _require_alive_browser()
     if err:
         return err
     if not _adapter:
@@ -3675,6 +5368,14 @@ async def fill_standard_fields(profile: dict) -> dict:
 
     snap = await _pa.snapshot()
     filled = sum(1 for i in snap.inputs if i.get("value"))
+    # V5: capture current page URL at the success moment of fill_standard_fields.
+    try:
+        if _page is not None:
+            _url_now = _page.url or ""
+            if _url_now:
+                _v5_flow_urls.add(_url_now)
+    except Exception:
+        pass
     return {"filled_count": filled, "total_fields": len(snap.inputs)}
 
 
@@ -3683,7 +5384,7 @@ async def fill_standard_fields(profile: dict) -> dict:
 async def fill_quick_answers(quick_answers: dict) -> dict:
     """Fill factual fields (work auth, sponsorship, experience) including radios.
     Returns: {filled_count}"""
-    err = _require_alive_browser()
+    err = await _require_alive_browser()
     if err:
         return err
     if not _adapter:
@@ -3699,6 +5400,14 @@ async def fill_quick_answers(quick_answers: dict) -> dict:
 
     snap = await _pa.snapshot()
     filled = sum(1 for i in snap.inputs if i.get("value"))
+    # V5: capture current page URL at the success moment of fill_quick_answers.
+    try:
+        if _page is not None:
+            _url_now = _page.url or ""
+            if _url_now:
+                _v5_flow_urls.add(_url_now)
+    except Exception:
+        pass
     return {"filled_count": filled}
 
 
@@ -3715,7 +5424,7 @@ async def upload_file(file_path: str, selector: str = "", stable_id: str = "") -
 
     Returns: {uploaded: bool, error: str | None, target: "adapter" | "selector" | "stable_id"}
     """
-    err = _require_alive_browser()
+    err = await _require_alive_browser()
     if err:
         return err
 
@@ -3774,7 +5483,7 @@ async def upload_file(file_path: str, selector: str = "", stable_id: str = "") -
 async def get_custom_questions() -> list:
     """Get unfilled custom questions that need answers.
     Returns: [{id, text, type, selector, options, required}]"""
-    err = _require_alive_browser()
+    err = await _require_alive_browser()
     if err:
         return [err]
     if not _adapter:
@@ -3791,7 +5500,7 @@ async def get_custom_questions() -> list:
 async def fill_custom_answer(question_id: str, answer: str) -> dict:
     """Type an answer into a custom question field.
     Returns: {filled, final_value}"""
-    err = _require_alive_browser()
+    err = await _require_alive_browser()
     if err:
         return err
     if not _adapter:
@@ -3806,16 +5515,89 @@ async def fill_custom_answer(question_id: str, answer: str) -> dict:
         return {"filled": False, "error": str(e)}
 
 
+def _prune_old_screenshots(screenshots_dir: Path, keep: int = 200) -> None:
+    """Retention sweep: keep only the `keep` most-recent PNGs under screenshots_dir.
+
+    Called after every named screenshot write.  Silently no-ops if the directory
+    has fewer files than the threshold or if any filesystem error occurs (never
+    raises — retention failure must never crash a tool call).
+    """
+    try:
+        pngs = sorted(screenshots_dir.glob("*.png"), key=lambda p: p.stat().st_mtime)
+        for stale in pngs[:-keep]:
+            try:
+                stale.unlink(missing_ok=True)
+            except OSError:
+                pass
+    except Exception:
+        pass
+
+
 @mcp.tool()
 @measure_tool
-async def take_screenshot(full_page: bool = True) -> str:
-    """Screenshot the current page. Returns file path for Claude to read."""
-    err = _require_alive_browser()
+async def take_screenshot(full_page: bool = True, max_height: int = 0,
+                          key: str = "") -> str:
+    """Screenshot the current page. Returns file path for Claude to read.
+
+    Args:
+        full_page: capture the full scrollable page (DEFAULT True — the agent
+            usually needs below-the-fold content to locate form elements).
+        max_height: OPT-IN cap (default 0 = no cap). When > 0, clips the capture
+            to the top `max_height` px instead of rendering the whole tall page
+            into one large in-memory PNG — useful on low-RAM machines. Default
+            (max_height=0) is byte-for-byte the original full_page behavior.
+        key:  OPT-IN label (default "" = temp). When non-empty, the screenshot is
+            written to a PERMANENT per-user path:
+              screenshots_dir()/<key>_<8-char uuid>.png
+            so it survives reboots and can be stored in the DB (e.g. key="pre" or
+            key="post" for the pre/post-submit captures).  Empty key keeps the
+            current temp-file behavior unchanged (augment-only).
+    """
+    err = await _require_alive_browser()
     if err:
         return f"Error: {err['error']} — {err['detail']} (last_url: {err['last_url'] or 'none'}, health: {err['system_health']['level']}, recovery: {err['recovery']['hint']})"
 
-    path = os.path.join(tempfile.gettempdir(), "stealth_browser_screenshot.png")
-    await _page.screenshot(path=path, full_page=full_page)
+    if key:
+        # Permanent named screenshot — lives under data_dir()/screenshots/
+        # (not profile_dir(), so profile_sync/backup never sweeps PII page captures).
+        try:
+            from mcp_server.app_paths import screenshots_dir as _screenshots_dir
+        except ImportError:
+            from app_paths import screenshots_dir as _screenshots_dir
+        short_id = uuid.uuid4().hex[:8]
+        sdir = _screenshots_dir()
+        path = str(sdir / f"{key}_{short_id}.png")
+        _do_prune = True
+    else:
+        path = os.path.join(tempfile.gettempdir(), "stealth_browser_screenshot.png")
+        _do_prune = False
+
+    if max_height and max_height > 0:
+        # Capped capture: clip to the top `max_height` px (avoids a large
+        # in-memory PNG on tall pages). `clip` overrides full_page in Playwright.
+        try:
+            width = await _page.evaluate(
+                "() => Math.max(document.documentElement.scrollWidth, "
+                "document.body ? document.body.scrollWidth : 0, window.innerWidth)")
+            width = int(width) or 0
+        except Exception:
+            width = 0
+        if not width:
+            vp = getattr(_page, "viewport_size", None) or {}
+            width = int(vp.get("width") or 1280)
+        await _page.screenshot(
+            path=path, clip={"x": 0, "y": 0, "width": width, "height": int(max_height)})
+    else:
+        await _page.screenshot(path=path, full_page=full_page)
+
+    if _do_prune:
+        # Retention sweep — keep the most-recent 200 named screenshots.
+        try:
+            from mcp_server.app_paths import screenshots_dir as _screenshots_dir
+        except ImportError:
+            from app_paths import screenshots_dir as _screenshots_dir
+        _prune_old_screenshots(_screenshots_dir())
+
     return path
 
 
@@ -3840,8 +5622,8 @@ async def scrape_page_text(max_chars: int = 6000, scope: str = "page") -> "str |
     Return type: str on fresh extraction, dict on cache hit or scope error.
     Callers must isinstance(result, str) before using as text.
     """
-    global _text_cache
-    err = _require_alive_browser()
+    global _text_cache, _text_cache_evictions
+    err = await _require_alive_browser()
     if err:
         return f"Error: {err['error']} — {err['detail']} (last_url: {err['last_url'] or 'none'}, health: {err['system_health']['level']}, recovery: {err['recovery']['hint']})"
 
@@ -4042,6 +5824,21 @@ async def scrape_page_text(max_chars: int = 6000, scope: str = "page") -> "str |
             "scraped_at_iso": iso,
             "bytes": len(text.encode("utf-8")),
         }
+        # SB-02: bound retained full-page text. Dict preserves insertion order, so pop
+        # the oldest entries past the cap (FIFO). A future hit on an evicted key simply
+        # re-scrapes and returns the full text — identical to a post-tab-switch cache
+        # reset, so correctness is unchanged; this only caps heap creep on long sessions.
+        if len(_text_cache) > _TEXT_CACHE_CAP:
+            try:
+                while len(_text_cache) > _TEXT_CACHE_CAP:
+                    _text_cache.pop(next(iter(_text_cache)))
+                    _text_cache_evictions += 1
+                # Occasional collect (this process only — never the browser) to release
+                # the freed text buffers; gated so it never runs on a hot path.
+                if _text_cache_evictions % 100 == 0:
+                    gc.collect()
+            except Exception:
+                pass
     return text
 
 
@@ -4160,7 +5957,7 @@ async def extract_application_instructions() -> dict:
     homoglyph / base64 obfuscation before matching.
     Returns: {how_to_apply, candidates[], adversarial_candidates[], full_jd_length,
     _scan_mode}"""
-    err = _require_alive_browser()
+    err = await _require_alive_browser()
     if err:
         return err
 
@@ -4222,7 +6019,7 @@ async def solve_captcha() -> dict:
     Tier 6: Cookie reuse (pre-loaded in stealth_navigate).
     Tier 7: Returns unsolved — Claude solves visually via take_screenshot + mouse_in_iframe.
     Returns: {detected, type, challenge, solved, solver, time, message}"""
-    err = _require_alive_browser()
+    err = await _require_alive_browser()
     if err:
         return err
 
@@ -4241,6 +6038,8 @@ async def solve_captcha() -> dict:
 
     ctype = captcha.get("provider", "unknown")
     challenge = captcha.get("challenge", "unknown")
+    # PL-6: sample health pre-captcha-solve so memory/CPU state is on disk
+    _sample_health("captcha_pre", {"type": ctype, "challenge": challenge})
     # hCaptcha-specific: "checkbox" means only the widget is visible.
     # Any other value (image_grid, canvas, drag, active) means the challenge
     # iframe is already showing — the /getcaptcha/ payload was already sent.
@@ -4314,6 +6113,8 @@ async def solve_captcha() -> dict:
 
     # Tier 7: Claude Vision fallback
     elapsed = time.time() - start
+    # PL-6: sample health post-captcha (all tiers failed) — captures state at failure
+    _sample_health("captcha_post_unsolved", {"type": ctype, "elapsed_s": f"{elapsed:.1f}"})
     return {
         "detected": True, "type": ctype, "challenge": challenge,
         "solved": False, "solver": None, "time": f"{elapsed:.1f}s",
@@ -4327,7 +6128,7 @@ async def solve_captcha() -> dict:
 @measure_tool
 async def go_back() -> dict:
     """Navigate back. Returns: {url, page_type}"""
-    err = _require_alive_browser()
+    err = await _require_alive_browser()
     if err:
         return err
 
@@ -4340,41 +6141,160 @@ async def go_back() -> dict:
 @measure_tool
 async def record_application(url: str, company: str = "", role: str = "",
                              resume_path: str = "", cover_letter_path: str = "",
-                             jd_text: str = "", details: dict = None) -> dict:
+                             jd_text: str = "", details: dict = None,
+                             screenshot_pre: str = "", screenshot_post: str = "",
+                             override_reason: str = "") -> dict:
     """Record a submitted application in the dedup ledger + rate-limit log + the rich SQLite row.
     Call this AFTER a successful form submission to prevent re-applying.
+    FJ-11/FJ-11a backstop: reads ENTERJOBS_MODE (loop-mode signal) + ENTERJOBS_FILTER_MODE;
+    loop+adaptive → HARD refuse when MISSING_DECISION (no APPLY_ELIGIBLE row) OR standing-VETO;
+    loop+shadow/legacy → MISSING_DECISION/VETO warning but still records (fail-open);
+    interactive → never blocked.
+    Returns: {recorded, already_applied, remaining_today} (+ _fj11_eligible, _fj11_verdict when set).
 
-    Pass the FULL context so the application is captured like /go + /auto-apply intend:
-      resume_path        — the resume PDF you uploaded (from the resume-tailor step)
-      cover_letter_path  — the cover-letter PDF you attached (from the cover-letter step)
-      jd_text            — the FULL job-description text you read (persisted to postings.jd_text)
-      details            — a dict of the rich, QUERYABLE job/company facts you read from the posting,
-                           so future searches/filters work. Capture EVERY field you can; when a field
-                           isn't listed, use "Unavailable" (for salary_text) or leave it out. Keys:
-                             location          job location, e.g. "<City>, <ST>"
-                             remote_policy     remote | hybrid | onsite
-                             salary_min/max    integers (annual USD) when a number is given
-                             salary_text       raw listed comp, e.g. "$150k–$250k/yr" or "Unavailable"
-                             employment_type   full-time | contract | part-time | internship
-                             seniority         entry | mid | senior | staff | lead | principal
-                             posted_date       when the JOB was posted (YYYY-MM-DD if shown)
-                             req_number        requisition / job ID
-                             skills            list of required skills / tech (e.g. ["ROS","Python"])
-                             sponsorship       offered | not_offered | unknown
-                             clearance         required clearance, or "none"
-                             headquarters      the COMPANY HQ location (distinct from job location)
-                             custom_answers    dict of EVERY application question→answer you submitted
-                                               (so the user can audit exactly what was entered)
-                             agent_notes       a short 1–3 sentence summary of WHAT you did and WHY
-                                               for this application (the user reads this to audit your
-                                               work — e.g. which persona/résumé, any judgment calls,
-                                               why you rated the fit as you did)
-    These land on the applications/posting/company rows (company + role auto-upserted from company/url).
-    Also checks if already applied (returns {already_applied: true} if so).
-    Returns: {recorded, already_applied, remaining_today}"""
+    V2 (ENTERJOBS_VETO_GATE=1, default on): self-captures the current page URL at record time
+    and checks chain [url, page_url] for standing vetoes.
+    Pass override_reason='<specific fact>' when you have verified a veto is a false positive.
+    Empty/absent override_reason → implicit stamp + LOUD WARNING; record still proceeds (INV-1).
+    INV-1 ABSOLUTE: no veto ever blocks a record.
+
+    V5 (ENTERJOBS_VETO_GATE=1): writes an alias applications row for the final page URL when
+    passed_url ≠ page_url AND the THREE-PART alias guard passes (same domain, non-generic path,
+    url was submitted in this session). This ensures is_seen(page_url) is true after record.
+
+    Pass the FULL context: resume_path, cover_letter_path, jd_text, screenshot_pre,
+    screenshot_post, details (dict of rich queryable job facts — location, remote_policy,
+    salary_min/max, salary_text, employment_type, seniority, posted_date, req_number, skills,
+    sponsorship, clearance, headquarters, custom_answers, agent_notes).
+    These land on the applications/posting/company rows (company + role auto-upserted).
+    Also checks if already applied (returns {already_applied: true} if so)."""
     try:
         from evaluator.dedup_filter import is_seen, record_applied
         from applicator.auto_apply import check_rate_limit
+
+        # ── V2: self-capture the current page URL at record time (the submitting tab).
+        # This is where the stale-tab URL-alias miss is caught: the page IS the ATS now.
+        # Linear /go path is safe (no tab ops between submit and record).
+        _final_page_url_captured: str = ""
+        try:
+            if _page is not None:
+                _final_page_url_captured = _page.url or ""
+        except Exception:
+            _final_page_url_captured = ""
+        # ── end V2 self-capture ──
+
+        # ── FJ-11 / FJ-11a: backstop — check candidate_decisions eligibility ──
+        # Look up whether this URL has an APPLY_ELIGIBLE row in candidate_decisions
+        # (written by FJ-10 evaluate_candidate).
+        #
+        # FJ-11a loop-mode signal:
+        #   ENTERJOBS_MODE=loop  → loop mode (set by run_json.py, inherited by MCP children)
+        #   absent / any other   → interactive mode
+        # Interactive mode is NEVER blocked — an explicit user choice always wins.
+        #
+        # FJ-11a enforcement matrix (loop mode only) — FJ-13 tri-state filter mode:
+        #   adaptive → HARD refuse — return {recorded:False, blocked:True} without writing.
+        #   shadow   → FAIL-OPEN-WITH-WARNING — log MISSING_DECISION/VETO, still record.
+        #   legacy   → FAIL-OPEN-WITH-WARNING — log MISSING_DECISION/VETO, still record.
+        _fj11_decision = _fj11_get_decision_for_url(url)  # None if no row exists
+        _fj11_eligible = (
+            _fj11_decision is not None
+            and str(_fj11_decision.get("verdict", "")).upper() == "APPLY_ELIGIBLE"
+        )
+        # V2: also detect standing-VETO verdict (RT-4d wire)
+        _fj11_is_standing_veto: bool = (
+            _fj11_decision is not None
+            and str(_fj11_decision.get("verdict", "")).upper().startswith("VETO")
+        )
+        # FJ-13: read tri-state filter mode (env > preferences.yml > "legacy")
+        _fj13_mode: str = _fj13_read_filter_mode()
+        # Backward-compat: loop-mode signal from inherited env
+        _fj11a_loop_mode: bool = (
+            os.environ.get("ENTERJOBS_MODE", "").lower() == "loop"
+        )
+        _fj11a_adaptive: bool = (_fj13_mode == "adaptive")
+        if not _fj11_eligible:
+            _fj11_verdict_str = (
+                _fj11_decision.get("verdict") if _fj11_decision else None
+            )
+            if _fj11a_loop_mode:
+                if _fj11a_adaptive:
+                    # ── FJ-11a enforcement (adaptive filter mode) ──
+                    # INV-1 ABSOLUTE: a standing VETO must NEVER block a record — only
+                    # MISSING_DECISION (no row at all) gets the hard refuse.
+                    # V2 RT-4d wire: STANDING_VETO → warn + log override_reason + fall through.
+                    if _fj11_is_standing_veto:
+                        # STANDING_VETO in adaptive mode: information + audit only (INV-1).
+                        # override_reason present → explicit false-positive acknowledgment.
+                        # override_reason absent  → implicit override; still records (INV-1).
+                        _fj11a_override_tag = (
+                            f"override_reason={override_reason!r}"
+                            if override_reason else "override_reason=(implicit)"
+                        )
+                        logger.warning(
+                            "FJ-11a STANDING_VETO (adaptive, loop): record_application "
+                            "for %r — verdict=%r, %s. "
+                            "INV-1: veto never blocks a record. Recording (fail-open).",
+                            url,
+                            _fj11_verdict_str,
+                            _fj11a_override_tag,
+                        )
+                        # fall through — record proceeds below
+                    else:
+                        # ── MISSING_DECISION hard block (adaptive mode only) ──
+                        # No candidate_decisions row exists at all. Loop may not apply
+                        # without an APPLY_ELIGIBLE decision row — call evaluate_candidate first.
+                        _fj11a_detail = (
+                            "FJ-11a: loop mode + adaptive filter requires an APPLY_ELIGIBLE "
+                            "candidate_decisions row before recording. Call evaluate_candidate "
+                            "first, then retry record_application."
+                        )
+                        logger.warning(
+                            "FJ-11a HARD BLOCK (MISSING_DECISION): loop-mode "
+                            "record_application refused for %r "
+                            "(verdict=%r, filter.mode=adaptive, override_reason=%r).",
+                            url,
+                            _fj11_verdict_str,
+                            override_reason or "(none)",
+                        )
+                        _, _remaining_blocked = check_rate_limit()
+                        return {
+                            "recorded": False,
+                            "blocked": True,
+                            "reason": "MISSING_DECISION",
+                            "detail": _fj11a_detail,
+                            "_fj11_eligible": False,
+                            "_fj11_verdict": _fj11_verdict_str,
+                            "_fj11_is_standing_veto": False,
+                            "_fj13_filter_mode": _fj13_mode,
+                            "remaining_today": _remaining_blocked,
+                        }
+                else:
+                    # ── FJ-11a FAIL-OPEN-WITH-WARNING (shadow / legacy filter mode) ──
+                    # Log the gap as a MISSING_DECISION/VETO warning but continue recording.
+                    _fj11a_reason = "STANDING_VETO" if _fj11_is_standing_veto else "MISSING_DECISION"
+                    logger.warning(
+                        "FJ-11a %s warning: loop-mode record_application for %r "
+                        "(verdict=%r, filter.mode=%r, override_reason=%r). "
+                        "Recording anyway (shadow/legacy mode). "
+                        "Switch filter.mode=adaptive to hard-block.",
+                        _fj11a_reason,
+                        url,
+                        _fj11_verdict_str,
+                        _fj13_mode,
+                        override_reason or "(none)",
+                    )
+            else:
+                # Interactive mode — emit a debug-level note, never block.
+                logger.debug(
+                    "FJ-11a (interactive): URL %r decision row verdict=%r "
+                    "(filter.mode=%r, override_reason=%r) — interactive mode, not blocked.",
+                    url,
+                    _fj11_verdict_str,
+                    _fj13_mode,
+                    override_reason or "(none)",
+                )
+        # ── end FJ-11 / FJ-11a ──
 
         # Fix-24: Only short-circuit on already-applied (not on queued).
         # is_seen(include_queued=False) returns True only for status='applied'.
@@ -4386,19 +6306,115 @@ async def record_application(url: str, company: str = "", role: str = "",
         # Detect queued → applied upgrade before overwriting the record.
         was_queued = is_seen(url, include_queued=True) and not already_applied
 
-        # Record in dedup ledger + mirror the RICH row (resume/cover/jd) to the DAO.
-        record_applied(url, company=company, role=role,
-                        resume_path=resume_path, cover_letter_path=cover_letter_path, jd_text=jd_text,
-                        details=details or {})
+        # D2: capture DAO write result from record_applied.
+        # _mirror_to_dao NEVER raises (UNIT-4a contract): DAO failure is signalled via bool
+        # return value (True = success, False = DAO failure).  record_applied() propagates
+        # that bool here so _dao_mirror_ok reflects whether the DB row was written.
+        # The .apply_log.json write is UNCONDITIONAL (cap SSOT — happens inside
+        # record_applied before _mirror_to_dao is called).
+        _dao_mirror_ok: bool = True  # D2: track DAO success separately from ledger write
+        _dao_mirror_error: str = ""
+        try:
+            # Record in dedup ledger + mirror the RICH row (resume/cover/jd/screenshots) to the DAO.
+            # V2/V5: inject override_reason + final_page_url + flow_urls into details so _mirror_to_dao
+            # → store.record_application can extract them (store reads _v2_override_reason /
+            # _v5_final_page_url / _v5_flow_urls from details as fallback — within footprint constraint).
+            _enriched_details = dict(details or {})
+            if override_reason:
+                _enriched_details["_v2_override_reason"] = override_reason
+            if _final_page_url_captured:
+                _enriched_details["_v5_final_page_url"] = _final_page_url_captured
+            # V5: forward the per-apply-flow URL set for guard (iii).
+            # Snapshot the current set as a sorted list (JSON-serialisable + deterministic).
+            # Then CLEAR the set so it scopes to exactly one apply flow — a previous round's
+            # same-ATS activity must NOT vouch for this round's stale tab.
+            _flow_snapshot = sorted(_v5_flow_urls)
+            _v5_flow_urls.clear()
+            if _flow_snapshot:
+                _enriched_details["_v5_flow_urls"] = _flow_snapshot
+            _dao_mirror_ok = record_applied(
+                url, company=company, role=role,
+                resume_path=resume_path, cover_letter_path=cover_letter_path, jd_text=jd_text,
+                screenshot_pre=screenshot_pre, screenshot_post=screenshot_post,
+                details=_enriched_details,
+            )
+        except Exception as _dao_exc:
+            # D2: record_applied propagated an unexpected exception (not the normal
+            # bool-return path).  Ledger write already committed (dedup_ledger.db write
+            # happened inside record_applied before _mirror_to_dao was called),
+            # but the rich DB row was LOST.  Report honestly.
+            _dao_mirror_ok = False
+            _dao_mirror_error = str(_dao_exc)
+            logger.error(
+                "D2 record_application: DAO mirror raised for url=%r — "
+                "ledger committed but DB row LOST: %s", url, _dao_exc,
+            )
 
-        # Record in rate limit log
+        # Record in rate limit log only — mirror=False because the rich applications row
+        # was ALREADY written above via record_applied() (~line 4708).  One tool call must
+        # produce EXACTLY ONE applications row; this call is rate-limit-log-only.
         from applicator.auto_apply import record_application as _record
-        _record(url=url, company=company, role=role)
+        _record(url=url, company=company, role=role, mirror=False)
+
+        # ── FJ-4d: DAO write-divergence diagnostic ───────────────────────────
+        # After record_applied (which mirrors to the DAO), query store.is_seen against
+        # the CANONICAL db path (store.db_path() via get_db() → data_dir/jobsearch.db,
+        # not profile/jobsearch.db) to confirm the applications row actually landed.
+        # A False here means the primary write succeeded in the ledger but the DAO row was
+        # lost (e.g. frozen-bundle db_path() fell back to a wrong/temp DB).
+        # Uses store.is_seen(include_queued=False) so "applied" status is required.
+        #
+        # D2 ground-truth semantics (reconciled):
+        #   _dao_confirmed=True  → is_seen confirmed the row landed; recorded=True.
+        #   _dao_confirmed=False AND _dao_mirror_ok=False → both signals negative; recorded=False.
+        #   _dao_confirmed=True  (even if _dao_mirror_ok=False) → write confirmed; recorded=True.
+        #   _dao_confirmed=False AND _dao_mirror_ok=True → unexpected divergence; log + recorded=False.
+        # The is_seen() check is the canonical oracle because it reads the ACTUAL DB state.
+        _dao_confirmed: bool = True  # optimistic default so any import error stays silent
+        try:
+            from db.store import is_seen as _store_is_seen
+            _dao_confirmed = _store_is_seen(url, include_queued=False)
+        except Exception as _dao_check_exc:
+            logger.debug("FJ-4d: dao-confirm check skipped (import error): %s", _dao_check_exc)
+        if not _dao_confirmed:
+            logger.error(
+                "FJ-4d WRITE DIVERGENCE: record_applied returned but store.is_seen(include_queued=False)=%r "
+                "for url=%r — DAO row may be in a wrong/temp DB (check db_path() resolution). "
+                "Applications row may be LOST in the packaged build.",
+                _dao_confirmed,
+                url,
+            )
+        # ── end FJ-4d ────────────────────────────────────────────────────────
 
         _, remaining = check_rate_limit()
+
+        # D2: recorded is True when is_seen() CONFIRMS the write OR _dao_mirror_ok succeeded.
+        # is_seen confirmation is the oracle — a confirmed write is never reported as failed.
+        # recorded=False only when BOTH _dao_mirror_ok is False AND is_seen cannot confirm.
+        _dao_write_ok = _dao_confirmed or _dao_mirror_ok
+        if not _dao_write_ok:
+            return {
+                "recorded": False,
+                "error": _dao_mirror_error or "D2: DAO mirror write failed (recorded:False from store)",
+                "_dao_confirmed": _dao_confirmed,
+                "remaining_today": remaining,
+                "_fj11_eligible": _fj11_eligible,
+                "_fj13_filter_mode": _fj13_mode,
+            }
+
         result = {"recorded": True, "already_applied": False, "remaining_today": remaining}
         if was_queued:
             result["upgraded_from"] = "queued"
+        # FJ-11 / FJ-13: expose decision + filter-mode metadata for callers to inspect.
+        result["_fj11_eligible"] = _fj11_eligible
+        result["_fj13_filter_mode"] = _fj13_mode
+        if _fj11_decision is not None:
+            result["_fj11_verdict"] = _fj11_decision.get("verdict")
+        # V2: expose standing-veto metadata so callers know override occurred
+        if _fj11_is_standing_veto:
+            result["_fj11_is_standing_veto"] = True
+        # FJ-4d: expose DAO write-confirmation so callers + tests can assert on it.
+        result["_dao_confirmed"] = _dao_confirmed
         return result
     except Exception as e:
         return {"recorded": False, "error": str(e)}
@@ -4408,15 +6424,120 @@ async def record_application(url: str, company: str = "", role: str = "",
 @measure_tool
 async def check_already_applied(url: str) -> dict:
     """Check if we've already applied to this URL. Call BEFORE starting a new application.
-    Returns: {applied: bool, remaining_today: int}"""
+
+    ENTERJOBS_VETO_GATE=1 (default on):
+      Returns {applied:bool, remaining_today:int} for clean URLs and genuine applies.
+      Returns {applied:false, veto_present:true, veto_verdict, veto_reason_code,
+               shadow_adaptive_verdict, veto_age_days, detail, remaining_today:int}
+      for a standing veto — informational only; callers MAY proceed.
+
+    ENTERJOBS_VETO_GATE=0: byte-compatible old behavior (veto conflated as applied:true).
+
+    Gate checks the CALLER url only (fires before navigation — _page.url is stale here).
+    INV-1 ABSOLUTE: this function never blocks or refuses anything.
+    """
     try:
-        from evaluator.dedup_filter import is_seen
         from applicator.auto_apply import check_rate_limit
-        applied = is_seen(url)
         _, remaining = check_rate_limit()
-        return {"applied": applied, "remaining_today": remaining}
+        # V5: record the passed URL as the first entry in the per-apply-flow set.
+        # This URL is the "known start" of this apply flow and anchors guard (iii)'s
+        # domain membership check.  Appended here (not replaced) so a caller that
+        # inspects multiple candidates before navigating accumulates all of them.
+        global _v5_flow_urls
+        if url:
+            _v5_flow_urls.add(url)
+        # V1: delegate to store.check_already_applied when gate is on
+        # (store.check_already_applied handles the ENTERJOBS_VETO_GATE kill-switch internally)
+        try:
+            import sys as _sys
+            if str(_JOB_SEARCH_DIR) not in _sys.path:
+                _sys.path.insert(0, str(_JOB_SEARCH_DIR))
+            from db import store as _store
+            result = _store.check_already_applied(url)
+            result["remaining_today"] = remaining
+            return result
+        except Exception as _store_e:
+            # Fail-safe: fall back to the legacy dedup_filter path if store import fails
+            import logging as _logging
+            _logging.getLogger(__name__).warning(
+                "VETO_GATE: store.check_already_applied failed (%s); falling back to is_seen",
+                _store_e,
+            )
+            from evaluator.dedup_filter import is_seen
+            applied = is_seen(url)
+            return {"applied": applied, "remaining_today": remaining}
     except Exception as e:
         return {"error": str(e)}
+
+
+# ── FJ-13: filter.mode plumbing ───────────────────────────────────────────────
+#
+# Tri-state filter mode read from ENTERJOBS_FILTER_MODE env var (inherits the
+# value set by run_json.py at loop startup) or from preferences.yml filter.mode.
+# Values: "legacy" (default) | "adaptive" | "shadow".
+#   legacy   → byte-identical legacy behavior (old gates enforced, new pipeline dormant).
+#   adaptive → new VETO→JUDGE→RANK pipeline is authoritative + hard backstop active.
+#   shadow   → legacy DECIDES, adaptive LOGS what it would have done; both decisions
+#              are written to candidate_decisions (shadow row keyed "shd_" + url_hash);
+#              a disagreement-report query surfaces divergences for owner review.
+# Default is SHADOW until GATE-FIELD flips it to adaptive.
+# NOTE [5e]: The comment formerly said "Default is LEGACY" — this was STALE.
+#   _fj13_read_filter_mode() returns "shadow" as the hard-coded fallback (see :6926).
+#   Shadow mode = legacy DECIDES + adaptive LOGS; "legacy" would mean pure old behavior.
+#   Correct the mental model: unset env + no prefs.yml → "shadow", not "legacy".
+
+def _fj13_read_filter_mode() -> str:
+    """Read the filter mode from env (ENTERJOBS_FILTER_MODE) or preferences.yml filter.mode.
+    Env var takes precedence.  Returns one of: 'legacy', 'adaptive', 'shadow'.
+    Fail-soft → 'legacy'."""
+    _VALID = frozenset(("legacy", "adaptive", "shadow"))
+    # 1. Env override (set by run_json.py before spawning MCP children)
+    env_val = os.environ.get("ENTERJOBS_FILTER_MODE", "").strip().lower()
+    if env_val in _VALID:
+        return env_val
+    # 2. preferences.yml filter.mode key
+    try:
+        try:
+            from app_paths import profile_path as _profile_path
+            prefs_path = _profile_path("preferences.yml")
+        except Exception:
+            prefs_path = _JOB_SEARCH_DIR / "preferences.yml"
+        if prefs_path.exists():
+            import yaml
+            with open(prefs_path, encoding="utf-8") as _f:
+                prefs = yaml.safe_load(_f) or {}
+            mode_val = str(prefs.get("filter", {}).get("mode", "")).strip().lower()
+            if mode_val in _VALID:
+                return mode_val
+    except Exception:
+        pass
+    return "shadow"
+
+
+# ── FJ-11: backstop lookup helper ─────────────────────────────────────────────
+
+def _fj11_get_decision_for_url(url: str) -> "dict | None":
+    """Look up the candidate_decisions row for *url* (by url_hash).
+
+    Uses the same md5[:16] key as _posting_id (the EnterJobs fit-judge writer is not
+    shipped in EnterWeb, so outside that product this lookup simply returns None).
+
+    Returns the row dict if found, or None.  Fail-soft — any import / DB error
+    returns None so record_application is never blocked by a lookup failure.
+
+    Called by record_application before persisting (FJ-11 backstop scaffold).
+    FJ-11a will consume the result to enforce loop-mode policy.
+    """
+    try:
+        import hashlib as _hl
+        from db.store import get_decision
+        url_hash = _hl.md5(
+            (url or "").lower().rstrip("/").encode("utf-8")
+        ).hexdigest()[:16]
+        return get_decision(url_hash)
+    except Exception as _e:
+        logger.debug("FJ-11: get_decision lookup failed (fail-soft): %s", _e)
+        return None
 
 
 @mcp.tool()
@@ -4433,23 +6554,54 @@ async def close_browser() -> dict:
     on the very next launch), delete `.session_cache/cookies_snapshot.json`
     and `fingerprint_snapshot.json` manually before the next tool call.
     """
-    # Fix-23: final snapshot refresh before tear-down. Bumps mtime so the
-    # 7-day clock starts from this close, not from the last navigation.
+    # CB6 + Fix-23: snapshot only on the real chat-end close.
+    # Per-round CDP disconnects (_cdp_session_is_reconnect=True) must NOT
+    # re-snapshot — the shared Chrome keeps its cookie DB live; CB5 reaper
+    # owns the flush on the real close.
     snapshot_refreshed = False
-    try:
-        path = await _snapshot_cookies_to_disk()
-        fp_ok = False
-        if _current_fingerprint:
-            fp_ok = _save_fingerprint_to_disk(_current_fingerprint)
-        snapshot_refreshed = bool(path) and fp_ok
-        logger.info(
-            "Fix-23: close_browser refreshed snapshot (cookies=%s fingerprint=%s)",
-            bool(path), fp_ok,
-        )
-    except Exception as _e:
-        logger.warning("Fix-23: close_browser snapshot refresh failed: %s", _e)
+    if _cdp_session_is_reconnect:
+        logger.info("CB6: per-round CDP disconnect — deferring snapshot to CB5 real close")
+    else:
+        try:
+            path = await _snapshot_cookies_to_disk()
+            fp_ok = False
+            if _current_fingerprint:
+                fp_ok = _save_fingerprint_to_disk(_current_fingerprint)
+            snapshot_refreshed = bool(path) and fp_ok
+            logger.info(
+                "Fix-23 (CB6 real close): refreshed snapshot (cookies=%s fp=%s)",
+                bool(path), fp_ok,
+            )
+        except Exception as _e:
+            logger.warning("Fix-23: close_browser snapshot refresh failed: %s", _e)
+        # K2: capture Login Data into the shared store beside the cookie snapshot.
+        await _snapshot_login_data()
 
+    # PL-6: log bridge shutdown so the log captures the last health state
+    _sample_health("bridge_shutdown")
+    # BS-4: capture pool ref + pid BEFORE _cleanup() nulls _pool.
+    # CB3 guard: if this session was a CDP reconnect (not a fresh launch) we must
+    # NOT tree-kill the Chrome process — it is a surviving shared browser owned by
+    # the chat-scope CB5 reaper.  Only kill when we launched the process ourselves.
+    _pool_for_kill = _pool
+    _this_round_launched = not _cdp_session_is_reconnect
     await _cleanup()
+    # BS-4: after Playwright context is closed, tree-kill any lingering chrome.exe
+    # process that Playwright left behind (Windows 11 field bug: chrome.exe lingers
+    # after context.close()).  Best-effort — never raises; only kills the recorded
+    # PID tree, never scans-and-kills all chrome processes.
+    # Skipped when this session was a CDP reconnect (CB3) — the surviving Chrome
+    # must stay alive for the next round; the CB5 reaper owns the real close.
+    if _pool_for_kill is not None and _this_round_launched:
+        try:
+            _pool_for_kill.kill_launched_browser_pid()
+        except Exception as _kill_err:
+            logger.debug("BS-4: kill_launched_browser_pid failed: %s", _kill_err)
+    elif _pool_for_kill is not None and not _this_round_launched:
+        logger.info(
+            "BS-4 (CB3): skipping kill_launched_browser_pid — this session "
+            "reconnected over CDP and does not own the Chrome process"
+        )
     return {"closed": True, "snapshot_refreshed": snapshot_refreshed}
 
 
@@ -4494,7 +6646,7 @@ async def audit_detectability(deep: bool = False) -> dict:
 
     Returns: {passed: bool, summary, hard_failures[], warnings[], checks[], deep?}
     """
-    err = _require_alive_browser()
+    err = await _require_alive_browser()
     if err:
         return err
     from anti_detection.detectability_audit import (
@@ -4690,6 +6842,8 @@ async def restart_browser() -> dict:
         notes.append(f"Cookies snapshotted to {snap_path}")
     else:
         notes.append("Cookie snapshot skipped (no context or snapshot failed)")
+    # K2: capture Login Data into the shared store beside the cookie snapshot.
+    await _snapshot_login_data()
 
     # 2b. Fingerprint snapshot — preserves UA/viewport so the site doesn't
     # see "same cookies, different fingerprint" on respawn.
@@ -4735,12 +6889,14 @@ async def restart_browser() -> dict:
     # _cleanup(), so this is belt-and-suspenders: it makes the invariant explicit
     # and guards against any future path that reuses an existing _page.
     global _snap_cache, _element_registry, _region_detector, _snap_counter, _text_cache
+    global _wall_prior_page_type
     from applicator.page_map import PageElementRegistry, RegionDetector
     _snap_cache = None
     _element_registry = PageElementRegistry()
     _region_detector = RegionDetector()
     _snap_counter = 0
     _text_cache = {}
+    _wall_prior_page_type = None  # B4: reset shadow classifier prior-state on restart
     logger.info(
         "Fix-4: v2 state re-initialized post-restart "
         "(_SNAPSHOT_V2=%s, registry=%r, detector=%r)",
@@ -4749,14 +6905,100 @@ async def restart_browser() -> dict:
     notes.append(f"v2 globals re-initialized (SNAPSHOT_V2={_SNAPSHOT_V2})")
 
     # 6/7. Restore cookies + tabs. With a persistent on-disk profile, Chrome
-    # restores cookies AND the prior tab session NATIVELY on relaunch
-    # (--restore-last-session), so the manual cookie add + tab re-open below are
-    # skipped — doing them would double-inject cookies and duplicate tabs.
-    from anti_detection.browser_pool import STEALTH_PERSISTENT as _PERSIST
+    # restores cookies AND prior tab URLs via the saved profile state on relaunch
+    # (restore_on_startup=5, crash-restore suppressed), so the manual cookie add
+    # + tab re-open below are skipped — doing them would double-inject cookies
+    # and duplicate tabs.
+    from anti_detection.browser_pool import (
+        STEALTH_PERSISTENT as _PERSIST,
+        _cookie_count_from_snapshot as _rb_cookie_count,
+        _choose_cookie_snapshot as _rb_choose_snap,
+    )
     cookies_restored = 0
     tabs_restored = 0
     if _PERSIST:
         notes.append("Persistent profile — cookies + tabs restored natively by Chrome")
+        # BS-3: even in the persistent path, a fallback/temp profile has zero
+        # cookies and Chrome's native restore has nothing to work with.  Check
+        # whether the pool fell back and seed from the origin snapshot when needed.
+        if _pool is not None:
+            _rb_origin = _pool.origin_profile_dir
+            if _rb_origin is not None:
+                _rb_active_dir = getattr(_pool, "_persistent_profile_dir", None)
+                _rb_active_snap = (
+                    Path(_rb_active_dir) / "cookies_snapshot.json"
+                    if _rb_active_dir else None
+                )
+                _rb_origin_snap = Path(_rb_origin) / "cookies_snapshot.json"
+                _rb_active_n = (
+                    _rb_cookie_count(_rb_active_snap) if _rb_active_snap else 0
+                )
+                _rb_origin_n = _rb_cookie_count(_rb_origin_snap)
+                _rb_import = _rb_choose_snap(
+                    _rb_active_n, _rb_origin_n, str(_rb_origin_snap)
+                )
+                if _rb_import:
+                    cookies_restored = await _restore_cookies_from_disk(path=_rb_import)
+                    notes.append(
+                        f"BS-3: seeded fallback profile from origin {_rb_origin} "
+                        f"({cookies_restored} cookies; active had {_rb_active_n})"
+                    )
+                else:
+                    notes.append(
+                        f"BS-3: no cookie import (active={_rb_active_n}, "
+                        f"origin={_rb_origin_n})"
+                    )
+        # K3: Login-Data import at launch (restart_browser _PERSIST path).
+        # After the persistent context is up, seed the active profile from the
+        # shared store.  Gate: provenance == 'real' only.  Backup-first is
+        # handled inside import_into_profile().
+        try:
+            import os as _k3r_os
+            import mcp_server.login_data_store as _k3r_lds
+            _k3r_provenance: str = ""
+            if _pool is not None:
+                try:
+                    _k3r_provenance = getattr(_pool, "_launch_provenance", "") or ""
+                except Exception:
+                    pass
+            if _k3r_lds.provenance_ok(_k3r_provenance):
+                _k3r_active_dir: "str | None" = None
+                if _pool is not None:
+                    try:
+                        _k3r_active_dir = getattr(_pool, "_persistent_profile_dir", None)
+                    except Exception:
+                        pass
+                if not _k3r_active_dir:
+                    _k3r_active_dir = str(_ACTIVE_PROFILE_DIR)
+                _k3r_active_login_data = _k3r_os.path.join(
+                    _k3r_active_dir, "Default", "Login Data"
+                )
+                _k3r_shared_db = _k3r_os.environ.get(
+                    "ENTERJOBS_LOGIN_SHARED_DB", ""
+                ).strip()
+                if not _k3r_shared_db:
+                    _k3r_shared_db = str(_SESSION_CACHE_DIR / "login_data_shared.db")
+                if _k3r_os.path.isfile(_k3r_shared_db):
+                    _k3r_lds.import_into_profile(_k3r_shared_db, _k3r_active_login_data)
+                    notes.append(
+                        f"K3: imported shared Login Data → {_k3r_active_login_data}"
+                    )
+                    logger.info(
+                        "K3 restart: imported shared Login Data %s → %s (provenance=%r)",
+                        _k3r_shared_db, _k3r_active_login_data, _k3r_provenance,
+                    )
+                else:
+                    logger.debug(
+                        "K3 restart: shared Login Data not yet populated (%s) — skipping",
+                        _k3r_shared_db,
+                    )
+            else:
+                logger.debug(
+                    "K3 restart: skipping Login Data import (provenance=%r != 'real')",
+                    _k3r_provenance,
+                )
+        except Exception as _k3r_e:
+            logger.warning("K3 restart: Login Data import failed: %s", _k3r_e)
     else:
         cookies_restored = await _restore_cookies_from_disk()
         notes.append(f"Restored {cookies_restored} cookies")
@@ -4787,7 +7029,56 @@ async def restart_browser() -> dict:
 
 @mcp.tool()
 @measure_tool
-async def generate_resume(company: str, role: str = "fullstack", jd_text: str = "") -> dict:
+async def reconnect_browser() -> dict:
+    """Force-recover a crashed/dead browser: tear down the current dead session
+    and respawn via _ensure_session.
+
+    Unlike restart_browser (which snapshots cookies/tabs and tries to preserve
+    state), reconnect_browser is the blunt force-recovery tool — it is
+    unconditional (no system-health gate) and always attempts the respawn,
+    making it suitable for an agent or run_json.py harness that has already
+    decided recovery is needed.
+
+    Returns: {
+        restarted: bool,
+        url: last URL re-navigated to (or None),
+        tabs_restored: int,
+        notes: list of informational strings
+    }
+
+    Behavior:
+    - If browser is already alive: records a note and returns restarted=False
+      (it is a no-op, safe to call speculatively).
+    - If browser is dead: calls restart_browser() (which handles full
+      snapshot/teardown/respawn/cookie-restore) and surfaces its result in
+      the reconnect_browser schema so callers see a consistent return shape.
+    """
+    notes: list = []
+    if _is_browser_alive():
+        notes.append("Browser is already alive — reconnect_browser is a no-op.")
+        return {
+            "restarted": False,
+            "url": _last_url,
+            "tabs_restored": 0,
+            "notes": notes,
+        }
+
+    notes.append("Browser is dead; delegating full recovery to restart_browser().")
+    result = await restart_browser()
+    return {
+        "restarted": result.get("restarted", False),
+        "url": result.get("url"),
+        "tabs_restored": result.get("tabs_restored", 0),
+        "notes": notes + result.get("notes", []),
+    }
+
+
+@mcp.tool()
+@measure_tool
+async def generate_resume(company: str, role: str = "fullstack", jd_text: str = "",
+                          max_bullets: int = 0, max_experience: int = 0,
+                          max_projects: int = 0, layout: str = "",
+                          max_pages: int = 0) -> dict:
     """Generate a targeted resume PDF for a company/role.
 
     Args:
@@ -4795,6 +7086,18 @@ async def generate_resume(company: str, role: str = "fullstack", jd_text: str = 
         role: Role tag (e.g. 'fullstack', 'ai', 'backend', 'mechanical')
         jd_text: Optional job description text for JD-aware bullet tailoring.
                  When provided, generate_resume.py runs in JD-aware mode.
+        max_bullets: Optional. If >0, cap bullets per entry. Use for in-process,
+                     layout-aware Path B repairs (avoids shelling out to the CLI).
+                     Default 0 leaves the builder default untouched.
+        max_experience: Optional. If >0, cap the number of EXPERIENCE entries.
+                        Default 0 = the page-budget default.
+        max_projects: Optional. If >0, cap the number of PROJECT entries.
+                      Default 0 = the page-budget default.
+        layout: Optional. If non-empty, force a résumé layout slug. Default ""
+                leaves the builder default untouched.
+        max_pages: Optional. If >0, set the page budget. Default 0 resolves the
+                   user's saved config `resume_pages` (1/2), else the historical
+                   2-page budget (unchanged behavior when no preference is set).
 
     Returns:
         {path, format, quality_warnings} where:
@@ -4811,7 +7114,11 @@ async def generate_resume(company: str, role: str = "fullstack", jd_text: str = 
     import json
     from pathlib import Path as _Path
 
-    pdf_path = generate_resume_pdf(company, role, jd_text=jd_text or None)
+    pdf_path = generate_resume_pdf(
+        company, role, jd_text=jd_text or None,
+        max_bullets=max_bullets, max_experience=max_experience,
+        max_projects=max_projects, layout=layout, max_pages=max_pages,
+    )
     if not pdf_path:
         return {"path": None, "error": "Resume generation failed", "quality_warnings": []}
 
@@ -4851,7 +7158,7 @@ async def generate_resume(company: str, role: str = "fullstack", jd_text: str = 
 async def scroll_page(direction: str = "down") -> dict:
     """Scroll the page like a human. direction: 'up' or 'down'.
     Returns: {scrolled}"""
-    err = _require_alive_browser()
+    err = await _require_alive_browser()
     if err:
         return err
     from applicator.human_behavior import human_scroll
@@ -4866,7 +7173,7 @@ async def scroll_in_iframe(iframe_selector: str = "", direction: str = "down",
     """Scroll inside an iframe, or scroll the main page if iframe_selector is empty.
     direction: 'up' or 'down'. amount: pixels to scroll.
     Returns: {scrolled}"""
-    err = _require_alive_browser()
+    err = await _require_alive_browser()
     if err:
         return err
     delta = amount if direction == "down" else -amount
@@ -4900,7 +7207,7 @@ async def scroll_in_region(
 
     Returns: {scrolled: bool, scrollTop: int, scrollLeft: int, error: str | None}
     """
-    err = _require_alive_browser()
+    err = await _require_alive_browser()
     if err:
         return err
     if not selector and not stable_id:
@@ -4964,7 +7271,7 @@ async def enable_user_interaction() -> dict:
     """Enable manual scrolling/clicking in the visible browser window.
     Call this when the user needs to interact manually (CAPTCHA, login).
     Returns: {enabled}"""
-    err = _require_alive_browser()
+    err = await _require_alive_browser()
     if err:
         return err
     await _page.evaluate("""() => {
@@ -4976,6 +7283,615 @@ async def enable_user_interaction() -> dict:
         document.body.focus();
     }""")
     return {"enabled": True}
+
+
+# ============================================================================
+# U3c — Handoff orchestration seam (stealth-login-fix-2026-07-14)
+#
+# resolve_security_wall_login() is the U2→U3 SEAM: when snapshot_page returns
+# security_wall (U2), the agent/run_json path routes here.  It runs the STRICT
+# SEQUENCE: release (U3a) → spawn transport-free Chrome (U3b) → human login →
+# wait_exit → relaunch Patchright (via _ensure_session), so the same user-data-
+# dir now carries device-bound Google credentials and the session is reused
+# without a new login challenge.
+#
+# Strict sequencing is enforced by the U3a/U3b fail-closed token contract:
+#   - release_profile_for_handoff() returns {'released': True/False, ...}
+#   - spawn_plain_chrome_for_login() requires released==True (never two Chromes)
+# Augment-only: reuses existing pool primitives; human-does-login preserved;
+# no persistent daemon (spawn → human → exit → relaunch is one-shot).
+# ============================================================================
+
+
+@mcp.tool()
+@measure_tool
+async def resolve_security_wall_login() -> dict:
+    """Resolve a Google 'browser or app may not be secure' security wall.
+
+    Call this when snapshot_page returns a security_wall event
+    (status=='blocked_by_security') during an attended Google sign-in flow.
+
+    STRICT SEQUENCE (enforced by fail-closed tokens — never two Chromes on
+    the same profile dir):
+
+    1. release  — tear down Patchright context so the profile SingletonLock
+                  releases; confirm the old Chrome PID is provably dead.
+                  If release fails (PID not confirmed dead) → STOP and fall
+                  back to in-place enable_user_interaction(); never proceed.
+    2. spawn    — launch a SEPARATE transport-free plain Chrome on the SAME
+                  user-data-dir.  Transport-free means NO remote-debugging-port,
+                  NO --enable-automation, NO --headless — so Google's security
+                  check passes.  If spawn fails → in-place fallback.
+    3. notify   — emit a desktop notification instructing the human to complete
+                  Google login in the plain Chrome window, then close it.
+    4. wait     — poll until the human closes the plain Chrome window.
+    5. relaunch — respawn Patchright on the now-authed dir via _ensure_session().
+                  The session already has device-bound credentials; Google will NOT
+                  re-challenge.
+    6. return   — {'ok': True, 'profile_dir': ..., 'resumed': True}
+
+    Falls back to enable_user_interaction() (in-place manual handoff) when any
+    step fails, so the human can always intervene even if the orchestrated path
+    cannot proceed.
+
+    Returns:
+        {ok: bool, profile_dir: str|None, stage: str, reason: str|None, resumed: bool}
+    """
+    global _pool, _last_url
+
+    # ── Step 1: release Patchright context (U3a) ─────────────────────────────
+    # Fail-closed: if _pool is not available or release fails, fall back to
+    # in-place handoff immediately.
+    if _pool is None:
+        logger.warning("U3c: _pool is None — cannot orchestrate handoff; falling back")
+        await enable_user_interaction()
+        return {
+            "ok": False,
+            "stage": "release",
+            "reason": "pool_unavailable",
+            "profile_dir": None,
+            "resumed": False,
+        }
+
+    try:
+        release_result = await _pool.release_profile_for_handoff()
+    except Exception as _exc:
+        logger.warning("U3c: release_profile_for_handoff raised: %s", _exc)
+        await enable_user_interaction()
+        return {
+            "ok": False,
+            "stage": "release",
+            "reason": f"release_exception: {_exc}",
+            "profile_dir": None,
+            "resumed": False,
+        }
+
+    if not release_result.get("released"):
+        reason = release_result.get("reason", "unknown")
+        logger.warning(
+            "U3c: release_profile_for_handoff returned released=False (reason=%s) "
+            "— falling back to in-place handoff",
+            reason,
+        )
+        await enable_user_interaction()
+        return {
+            "ok": False,
+            "stage": "release",
+            "reason": reason,
+            "profile_dir": release_result.get("profile_dir"),
+            "resumed": False,
+        }
+
+    profile_dir: str = release_result["profile_dir"]
+    logger.info("U3c: profile released (profile_dir=%s, pid=%s)", profile_dir, release_result.get("pid"))
+
+    # ── Step 2: spawn transport-free plain Chrome (U3b) ──────────────────────
+    # Pass the release dict as the fail-closed token (U3b asserts released==True).
+    try:
+        spawn_result = _pool.spawn_plain_chrome_for_login(profile_dir, release_result)
+    except Exception as _exc:
+        logger.warning("U3c: spawn_plain_chrome_for_login raised: %s", _exc)
+        await enable_user_interaction()
+        return {
+            "ok": False,
+            "stage": "spawn",
+            "reason": f"spawn_exception: {_exc}",
+            "profile_dir": profile_dir,
+            "resumed": False,
+        }
+
+    if not spawn_result.get("spawned"):
+        reason = spawn_result.get("reason", "unknown")
+        logger.warning(
+            "U3c: spawn_plain_chrome_for_login returned spawned=False (reason=%s) "
+            "— falling back to in-place handoff",
+            reason,
+        )
+        await enable_user_interaction()
+        return {
+            "ok": False,
+            "stage": "spawn",
+            "reason": reason,
+            "profile_dir": profile_dir,
+            "resumed": False,
+        }
+
+    plain_chrome_pid: int = spawn_result["pid"]
+    logger.info(
+        "U3c: plain Chrome spawned (pid=%s, argv=%s)",
+        plain_chrome_pid,
+        spawn_result.get("argv"),
+    )
+
+    # ── Step 3: surface desktop notification to the human ────────────────────
+    # Best-effort — notification failure must NOT block the handoff flow.
+    _NOTIF_MSG = (
+        "EnterJobs: Google sign-in required in the browser window that just opened. "
+        "Complete login, then CLOSE that Chrome window to resume automation."
+    )
+    try:
+        import platform as _platform_mod
+        _sys_name = _platform_mod.system()
+        if _sys_name == "Darwin":
+            import subprocess as _subp
+            _subp.run(
+                ["osascript", "-e",
+                 f'display notification "{_NOTIF_MSG}" with title "EnterJobs — Login Required"'],
+                timeout=5,
+                check=False,
+            )
+        elif _sys_name == "Windows":
+            import subprocess as _subp
+            _subp.run(
+                ["powershell", "-Command",
+                 f'[System.Windows.Forms.MessageBox]::Show("{_NOTIF_MSG}", "EnterJobs")'],
+                timeout=5,
+                check=False,
+            )
+        # Linux: skip (no safe assumption about notification daemon)
+    except Exception as _notif_exc:
+        logger.debug("U3c: desktop notification failed (non-fatal): %s", _notif_exc)
+
+    _sample_health(
+        "u3c_handoff_spawned",
+        {"profile_dir": profile_dir, "plain_chrome_pid": plain_chrome_pid},
+    )
+
+    # ── Step 4: wait for the human to close plain Chrome ─────────────────────
+    try:
+        _pool.wait_plain_chrome_exit(plain_chrome_pid)
+    except Exception as _exc:
+        logger.warning("U3c: wait_plain_chrome_exit raised: %s (proceeding to relaunch)", _exc)
+        # Non-fatal: the Chrome window may have closed before we started polling.
+
+    logger.info("U3c: plain Chrome window closed; relaunching Patchright on authed profile")
+
+    # ── Step 5: relaunch Patchright on the now-authed profile dir ────────────
+    # Use the existing _ensure_session() path exactly as restart_browser does.
+    # _cleanup() should not be needed — the context was already released in step 1.
+    # Belt-and-suspenders: if _page is somehow still set, call _cleanup() first
+    # so _ensure_session() sees _page==None and takes the full init path.
+    global _page
+    if _page is not None:
+        try:
+            await _cleanup()
+        except Exception as _cl_exc:
+            logger.debug("U3c: pre-relaunch _cleanup raised (continuing): %s", _cl_exc)
+
+    target_url = _last_url
+
+    # ── L1-carry: pin the relaunch to the authed profile_dir ─────────────────
+    # Set _handoff_pinned_profile_dir on the pool so that the upcoming
+    # _ensure_session() → _ensure_persistent_chrome_context() call bypasses
+    # the normal pool cascade and re-claims the SAME authed dir (the one the
+    # human just wrote Google cookies into).
+    # Without this pin the cascade sees the now-released lease as free, but
+    # another warm slot may rank higher, OR (if only one warm slot exists) the
+    # slot is reclaimed correctly but we rely on warmth-rank luck — on Windows
+    # with a cold pool the cascade falls to a NEW temp fallback dir (logged out).
+    # The pin makes the target deterministic and fail-closed.
+    if _pool is not None and profile_dir:
+        _pool._handoff_pinned_profile_dir = profile_dir
+        logger.info(
+            "U3c: L1-carry: set handoff_pinned_profile_dir=%s on pool", profile_dir,
+        )
+
+    try:
+        await _ensure_session(target_url)
+    except Exception as _exc:
+        # Clear the pin on failure so a subsequent normal launch isn't confused.
+        if _pool is not None:
+            _pool._handoff_pinned_profile_dir = None
+        logger.error("U3c: _ensure_session failed after handoff: %s", _exc)
+        return {
+            "ok": False,
+            "stage": "relaunch",
+            "reason": f"ensure_session_failed: {_exc}",
+            "profile_dir": profile_dir,
+            "resumed": False,
+        }
+
+    # Verify the relaunch landed on the authed dir (not a fallback temp dir).
+    # FAIL-CLOSED: if somehow the relaunch ended up on a different dir, report
+    # it clearly so the caller knows the cookies may not have carried.
+    _relaunched_dir = getattr(_pool, "_persistent_profile_dir", None) if _pool else None
+    if _relaunched_dir and profile_dir:
+        import os as _os_l1
+        _expected = _os_l1.path.normcase(_os_l1.path.abspath(profile_dir))
+        _got = _os_l1.path.normcase(_os_l1.path.abspath(_relaunched_dir))
+        if _got != _expected:
+            logger.error(
+                "U3c: L1-carry GUARD FAIL: relaunch landed on %s but authed dir is %s "
+                "— cookies likely NOT carried (logged out on wrong profile).",
+                _relaunched_dir, profile_dir,
+            )
+            # FAIL-CLOSED: the login did not carry — do not report success.
+            if _pool is not None:
+                _pool._handoff_pinned_profile_dir = None
+            return {
+                "ok": False,
+                "stage": "relaunch",
+                "reason": "login_not_carried",
+                "message": (
+                    "Relaunch landed on a non-authed/temp profile — the login did not carry; "
+                    "not proceeding logged-out."
+                ),
+                "profile_dir": _relaunched_dir,
+                "resumed": False,
+            }
+        elif _os_l1.path.basename(_relaunched_dir).startswith("stealth_profile_fallback_"):
+            logger.error(
+                "U3c: L1-carry GUARD FAIL: relaunch landed on a temp fallback dir %s "
+                "— cookies NOT carried (logged out).", _relaunched_dir,
+            )
+            # FAIL-CLOSED: the login did not carry — do not report success.
+            if _pool is not None:
+                _pool._handoff_pinned_profile_dir = None
+            return {
+                "ok": False,
+                "stage": "relaunch",
+                "reason": "login_not_carried",
+                "message": (
+                    "Relaunch landed on a non-authed/temp profile — the login did not carry; "
+                    "not proceeding logged-out."
+                ),
+                "profile_dir": _relaunched_dir,
+                "resumed": False,
+            }
+        else:
+            logger.info(
+                "U3c: L1-carry GUARD OK: relaunch confirmed on authed profile_dir=%s",
+                _relaunched_dir,
+            )
+
+    logger.info(
+        "U3c: Patchright relaunched on authed profile (profile_dir=%s, url=%s)",
+        profile_dir,
+        target_url,
+    )
+    _sample_health(
+        "u3c_handoff_complete",
+        {"profile_dir": profile_dir, "url": target_url},
+    )
+
+    return {
+        "ok": True,
+        "profile_dir": profile_dir,
+        "stage": "complete",
+        "reason": None,
+        "resumed": True,
+    }
+
+
+# ============================================================================
+# U4 — switch_session MCP tool (stealth-login-fix-2026-07-14)
+#
+# Switches the active browser to a desired saved session/profile dir with an
+# ANTI-THEFT availability check so it NEVER steals a live-held session.
+#
+# REGIME: this tool is the agent-facing complement to restart_browser.  Where
+# restart_browser respawns on the SAME profile dir, switch_session moves to a
+# DIFFERENT profile dir — but only when that dir is provably available (no live
+# OS SingletonLock and no live-PID .ej_lease marker written by U1b).
+#
+# ANTI-THEFT (the hard rule):
+#   If the target's _profile_lock_state() is 'live'/'unknown' OR a <target>/
+#   .ej_lease marker exists holding a LIVE pid → REFUSE and return
+#   {switched:false, reason:'in_use'}.  The current session is UNTOUCHED —
+#   no _cleanup, no _release_pool_slot, no respawn when the target is busy.
+#
+# AVAILABLE path (lock 'free'/'dead', no live-PID marker):
+#   1. Reclaim a 'dead' OS lock via _clear_stale_profile_lock (same pattern as
+#      _lease_pool_slot / U1b).
+#   2. Reclaim a dead-PID .ej_lease marker via os.unlink (same reclaim as U1b).
+#   3. _release_pool_slot(<current leased dir>) — free the profile we are
+#      leaving (so it re-enters the available set for sibling processes).
+#   4. _try_claim_lease(target) — atomically claim the target cross-process.
+#   5. Teardown current context via _cleanup().
+#   6. Respawn on target via _ensure_session(_last_url) — exactly mirrors
+#      restart_browser; there is NO in-place context.user_data_dir mutation.
+#   7. Return {switched:true, profile:target}.
+#
+# Augment-only: reuses _profile_lock_state/_pid_alive/_clear_stale_profile_lock
+# + U1b's _try_claim_lease/_release_pool_slot + the existing _cleanup/
+# _ensure_session respawn path.  No new stealth flag, no daemon.
+# ============================================================================
+
+
+@mcp.tool()
+@measure_tool
+async def switch_session(target: str) -> dict:
+    """Switch to a specific saved session.
+
+    FIRST verify the target session is not currently in use by another running
+    instance — this tool refuses to switch to a live-held session so it never
+    steals an active browser; pick a different session or continue on the
+    current one if the target is busy.
+
+    target: absolute path to a Chrome user-data-dir OR a pool slot name
+            (e.g. 'slot_2', 'slot_3') resolved via _pool_slots().
+
+    Returns:
+        On success: {switched: true, profile: <resolved_dir>}
+        On refusal: {switched: false, reason: 'in_use',
+                     message: 'Session in use by another live instance — ...',
+                     profile: <resolved_dir>}
+        On error:   {switched: false, reason: 'bad_target'|'claim_failed'|
+                     'respawn_failed'|..., message: ..., profile: <resolved_dir>}
+
+    Behavior matrix:
+    - Target lock 'live'/'unknown' or live-PID .ej_lease present
+                               → switched:false, reason:'in_use'; CURRENT SESSION
+                                 PRESERVED (no teardown, no release, no respawn)
+    - Target lock 'dead' + dead-PID marker
+                               → reclaim lock + unlink stale marker, then switch
+    - Target available         → _release_pool_slot(current) + _try_claim_lease
+                                 (target) + _cleanup + _ensure_session → switched:true
+    - target unresolvable      → switched:false, reason:'bad_target'
+    """
+    global _pool, _last_url, _page
+
+    # ── Step 1: resolve target to a concrete profile dir ─────────────────────
+    # Accept: an absolute user-data-dir path, OR a pool slot name like 'slot_2'.
+    resolved_dir: str | None = None
+    if os.path.isabs(target):
+        # Absolute path — use as-is (caller's explicit dir).
+        resolved_dir = target
+    else:
+        # Try to resolve as a pool slot name ('slot_1', 'slot_2', etc.)
+        # or a short alias that matches the basename of a pool slot.
+        try:
+            from anti_detection.browser_pool import _pool_slots as _bp_pool_slots
+            _slots = _bp_pool_slots()
+            for _slot in _slots:
+                _basename = os.path.basename(_slot)
+                if _basename == target or _slot == target:
+                    resolved_dir = _slot
+                    break
+        except Exception as _slot_exc:
+            logger.debug("switch_session: _pool_slots lookup failed: %s", _slot_exc)
+
+    if not resolved_dir:
+        logger.warning(
+            "switch_session: cannot resolve target %r to a profile dir", target
+        )
+        return {
+            "switched": False,
+            "reason": "bad_target",
+            "message": f"Cannot resolve '{target}' to a profile dir. "
+                       "Pass an absolute path or a pool slot name (e.g. 'slot_2').",
+            "profile": None,
+        }
+
+    logger.info("switch_session: resolved target %r → %s", target, resolved_dir)
+
+    # ── Step 2: ANTI-THEFT availability check BEFORE touching current session ─
+    # Rule: if the target is in use by ANY live process, REFUSE.  The current
+    # session is left completely untouched (no release, no cleanup, no respawn).
+    # REGIME comment: two layers of liveness evidence are checked in order —
+    # the OS Chrome SingletonLock and the U1b on-disk .ej_lease marker.
+
+    # Layer A: OS SingletonLock (Chrome holds this while running on the profile).
+    try:
+        from anti_detection.browser_pool import (
+            _profile_lock_state as _bp_lock_state,
+            _clear_stale_profile_lock as _bp_clear_stale,
+            _pid_alive as _bp_pid_alive,
+            _try_claim_lease as _bp_try_claim,
+            _release_pool_slot as _bp_release,
+        )
+    except ImportError:
+        logger.error("switch_session: cannot import browser_pool helpers — aborting")
+        return {
+            "switched": False,
+            "reason": "import_failed",
+            "message": "browser_pool helpers not importable.",
+            "profile": resolved_dir,
+        }
+
+    lock_state = _bp_lock_state(resolved_dir)
+    if lock_state in ("live", "unknown"):
+        logger.warning(
+            "switch_session: target %s lock_state=%s — refusing (anti-theft)",
+            resolved_dir,
+            lock_state,
+        )
+        return {
+            "switched": False,
+            "reason": "in_use",
+            "message": (
+                "Session in use by another live instance — not switching; "
+                "current session preserved."
+            ),
+            "profile": resolved_dir,
+        }
+
+    # Dead SingletonLock → reclaim it so the profile can be relaunched.
+    if lock_state == "dead":
+        try:
+            _bp_clear_stale(resolved_dir)
+            logger.info("switch_session: reclaimed dead OS lock on %s", resolved_dir)
+        except Exception as _clr_exc:
+            logger.debug("switch_session: _clear_stale_profile_lock failed: %s", _clr_exc)
+
+    # Layer B: U1b .ej_lease cross-process marker.
+    _lease_path = os.path.join(resolved_dir, ".ej_lease")
+    if os.path.exists(_lease_path):
+        try:
+            with open(_lease_path, "r") as _lf:
+                _holder_pid = int(_lf.read().strip())
+            if _bp_pid_alive(_holder_pid):
+                # Live-PID lease — the target is held by a running sibling.
+                logger.warning(
+                    "switch_session: target %s has live .ej_lease (pid=%s) — refusing",
+                    resolved_dir,
+                    _holder_pid,
+                )
+                return {
+                    "switched": False,
+                    "reason": "in_use",
+                    "message": (
+                        "Session in use by another live instance — not switching; "
+                        "current session preserved."
+                    ),
+                    "profile": resolved_dir,
+                }
+            else:
+                # Dead-PID lease → stale marker; reclaim it.
+                try:
+                    os.unlink(_lease_path)
+                    logger.info(
+                        "switch_session: reclaimed dead-PID .ej_lease (pid=%s) on %s",
+                        _holder_pid,
+                        resolved_dir,
+                    )
+                except FileNotFoundError:
+                    pass  # concurrent reclaim race — fine
+        except Exception as _lease_exc:
+            # Cannot read/parse the marker — treat as live (fail-closed).
+            logger.warning(
+                "switch_session: cannot read .ej_lease on %s (%s) — refusing (fail-closed)",
+                resolved_dir,
+                _lease_exc,
+            )
+            return {
+                "switched": False,
+                "reason": "in_use",
+                "message": (
+                    "Session in use by another live instance — not switching; "
+                    "current session preserved."
+                ),
+                "profile": resolved_dir,
+            }
+
+    # ── Step 3: release the current leased profile ───────────────────────────
+    # Free the profile we are leaving so it re-enters the available set for any
+    # sibling process to rank and claim.
+    _current_leased: str | None = None
+    if _pool is not None:
+        _current_leased = getattr(_pool, "_leased_profile_dir", None)
+    if _current_leased:
+        try:
+            _bp_release(_current_leased)
+            logger.info(
+                "switch_session: released current leased profile %s", _current_leased
+            )
+        except Exception as _rel_exc:
+            logger.debug("switch_session: _release_pool_slot raised: %s", _rel_exc)
+
+    # ── Step 4: atomically claim the target cross-process ────────────────────
+    claimed = _bp_try_claim(resolved_dir)
+    if not claimed:
+        # Claim race lost — another process claimed the target between our check
+        # and our claim attempt.  Fail-closed without touching the current session.
+        logger.warning(
+            "switch_session: _try_claim_lease(%s) failed (race?) — abort switch",
+            resolved_dir,
+        )
+        return {
+            "switched": False,
+            "reason": "claim_failed",
+            "message": (
+                f"Could not atomically claim '{resolved_dir}' — "
+                "another process may have taken it. Try again or pick a different session."
+            ),
+            "profile": resolved_dir,
+        }
+
+    # Record the new leased dir on the pool so teardown can release it, AND pin
+    # the relaunch to it.  Without the pin _ensure_session() runs the normal
+    # warmth-rank pool cascade and launches on whichever slot ranks highest
+    # (observed 2026-09-17: target=…/work, Chrome came up on slot_2) — the
+    # lease was held on the target but the browser never ran there.  The pin is
+    # the same L1-carry mechanism U3c uses; the pinned path re-claims the lease,
+    # which is idempotent for our own pid (see _try_claim_lease).
+    if _pool is not None:
+        try:
+            _pool._leased_profile_dir = resolved_dir
+            _pool._handoff_pinned_profile_dir = resolved_dir
+        except Exception:
+            pass
+
+    # ── Step 5: tear down current context and respawn on target ──────────────
+    # Mirror restart_browser exactly: _cleanup() + _ensure_session().
+    # There is NO in-place context.user_data_dir mutation — create_persistent_context
+    # takes no dir arg; a switch IS a teardown + respawn on the new dir.
+    try:
+        await _cleanup()
+    except Exception as _cl_exc:
+        logger.debug("switch_session: _cleanup raised (continuing): %s", _cl_exc)
+
+    target_url = _last_url
+    try:
+        await _ensure_session(target_url)
+    except Exception as _es_exc:
+        logger.error("switch_session: _ensure_session failed: %s", _es_exc)
+        # Clear the pin so a subsequent normal launch isn't confused, and
+        # unlink the claim marker so we don't strand a lease on a profile we
+        # couldn't actually launch.
+        if _pool is not None:
+            try:
+                _pool._handoff_pinned_profile_dir = None
+            except Exception:
+                pass
+        try:
+            _bp_release(resolved_dir)
+        except Exception:
+            pass
+        return {
+            "switched": False,
+            "reason": "respawn_failed",
+            "message": f"Respawn on '{resolved_dir}' failed: {_es_exc}",
+            "profile": resolved_dir,
+        }
+
+    # Fail-closed observable: confirm the pool actually launched on the target.
+    # Never report switched=True while Chrome is running on some other slot.
+    _launched_on = getattr(_pool, "_leased_profile_dir", None) if _pool is not None else None
+    if _launched_on and os.path.abspath(_launched_on) != os.path.abspath(resolved_dir):
+        logger.error(
+            "switch_session: launched on %s, not the requested %s", _launched_on, resolved_dir
+        )
+        return {
+            "switched": False,
+            "reason": "launched_elsewhere",
+            "message": (
+                f"Browser came up on '{_launched_on}' instead of '{resolved_dir}' — "
+                "the pool cascade overrode the target."
+            ),
+            "profile": resolved_dir,
+            "launched_on": _launched_on,
+        }
+
+    logger.info(
+        "switch_session: switched to %s (url=%s)", resolved_dir, target_url
+    )
+    _sample_health("switch_session_complete", {"profile": resolved_dir, "url": target_url})
+
+    return {
+        "switched": True,
+        "profile": resolved_dir,
+    }
 
 
 # ============================================================================
@@ -5008,7 +7924,7 @@ async def browser_evaluate(js: str, args: dict = None) -> dict:
       - Read CSRF tokens: `() => document.querySelector('meta[name=csrf-token]')?.content`
       - Synthesize React event chains: see `dispatch_event` for the parameterized version
     """
-    err = _require_alive_browser()
+    err = await _require_alive_browser()
     if err:
         return err
     try:
@@ -5045,7 +7961,7 @@ async def dispatch_event(
     that ignore Playwright's auto-fired events and require a synthetic chain
     to update their internal state.
     """
-    err = _require_alive_browser()
+    err = await _require_alive_browser()
     if err:
         return err
 
@@ -5130,7 +8046,7 @@ async def inspect_dom(
       error: str | null
     }
     """
-    err = _require_alive_browser()
+    err = await _require_alive_browser()
     if err:
         return err
 
@@ -5271,6 +8187,293 @@ async def cookie_import(cookies: list = None, restore_from_disk: bool = False) -
         return {"imported": 0, "source": None, "error": "no cookies provided"}
     except Exception as e:
         return {"imported": 0, "source": None, "error": str(e)[:500]}
+
+
+@mcp.tool()
+@measure_tool
+async def clear_cookies(domains: list = None) -> dict:
+    """Clear browser cookies, optionally scoped to specific domains.
+
+    domains: optional list of domain substrings to clear. Uses substring
+             matching (same semantics as cookie_export) — e.g. ['linkedin.com']
+             matches 'www.linkedin.com', '.linkedin.com', etc. If None, clears
+             ALL cookies from the context.
+
+    After clearing, immediately snapshots the updated (reduced) cookie jar to
+    disk so a browser restart or cookie_import(restore_from_disk=True) cannot
+    resurrect the cleared cookies.
+
+    Best-effort also purges matching captcha_cookies/{domain}.json side-files.
+    Those files are loaded on every navigate (stealth_navigate / _do_navigate_session)
+    and re-injected into the context; if they are not removed the cleared cookies
+    would come back on the very next navigation.
+
+    Returns: {cleared: int, remaining: int, snapshot_updated: bool, error: str | null}
+
+    NOTE: adding this tool = MCP schema change — requires a Claude Code restart
+    on the user's machine to expose the new tool in the active session.
+    """
+    if _context is None:
+        return {"cleared": 0, "remaining": 0, "snapshot_updated": False, "error": "no browser context"}
+    try:
+        all_cookies = await _context.cookies()
+        if not domains:
+            # Clear all cookies and all captcha side-files
+            cleared = len(all_cookies)
+            await _context.clear_cookies()
+            survivors = []
+            domains_lower = None  # sentinel: remove all captcha files
+        else:
+            domains_lower = [d.lower() for d in domains]
+            # Survivors = cookies whose domain does NOT match any filter substring
+            survivors = [
+                c for c in all_cookies
+                if not any(d in (c.get("domain", "") or "").lower() for d in domains_lower)
+            ]
+            cleared = len(all_cookies) - len(survivors)
+            await _context.clear_cookies()
+            if survivors:
+                await _context.add_cookies(survivors)
+
+        # Immediately snapshot so restart / restore_from_disk can't resurrect cleared cookies
+        snap = await _snapshot_cookies_to_disk()
+        snapshot_updated = snap is not None
+
+        # Best-effort: purge matching captcha_cookies side-files so they don't
+        # re-inject on the next navigate call (_do_navigate_session loads them).
+        try:
+            captcha_dir = _data_dir() / "captcha_cookies"
+            if captcha_dir.exists():
+                for cap_file in list(captcha_dir.iterdir()):
+                    if cap_file.suffix != ".json":
+                        continue
+                    # file stem is the hostname, e.g. "www.linkedin.com"
+                    file_domain = cap_file.stem.lower()
+                    if domains_lower is None or any(d in file_domain for d in domains_lower):
+                        try:
+                            cap_file.unlink()
+                            logger.info("clear_cookies: removed captcha side-file %s", cap_file.name)
+                        except Exception as _unlink_err:
+                            logger.warning(
+                                "clear_cookies: could not remove captcha side-file %s: %s",
+                                cap_file.name, _unlink_err,
+                            )
+        except Exception as _cap_err:
+            logger.warning("clear_cookies: captcha side-file sweep failed: %s", _cap_err)
+
+        return {
+            "cleared": cleared,
+            "remaining": len(survivors),
+            "snapshot_updated": snapshot_updated,
+            "error": None,
+        }
+    except Exception as e:
+        return {"cleared": 0, "remaining": 0, "snapshot_updated": False, "error": str(e)[:500]}
+
+
+@mcp.tool()
+@measure_tool
+async def organic_navigate(url: str, via: str = "google") -> dict:
+    """Navigate to a URL via an organic search arrival — search Google/Bing for the
+    target, then click the matching result link.
+
+    WHY THIS EXISTS — the honest anti-detection story:
+    `page.goto(url)` (used by stealth_navigate and _do_navigate_session) is
+    HTTP-protocol-correct for a cold nav: same as a typed URL bar entry, it produces
+    Sec-Fetch-Site:none and no Referer — indistinguishable from address-bar typing at
+    the wire level.  The detectable gap is NOT the goto itself; it is the ABSENCE of an
+    organic referrer chain.  A real user arriving at a job-board landing page almost
+    always arrives via a Google/Bing search click — the browser fires a cross-site
+    Referer header (https://www.google.com/...) and Sec-Fetch-Site:cross-site.  That
+    referrer fingerprint is something detectors and bot-scoring systems notice at the
+    application-session level.  organic_navigate closes that gap by performing a real
+    search and clicking through — genuine click-initiated navigation that produces the
+    correct Referer + Sec-Fetch-Site headers.
+
+    HONEST LIMIT — address-bar typing is CDP-architecturally impossible:
+    CDP/Playwright targets the page renderer process, not the browser's omnibox chrome.
+    There is no API — in Playwright, Patchright, or any CDP-based driver — to type into
+    the address bar and press Enter.  page.goto() is the correct and only available
+    mechanism for programmatic URL loading, and it is semantically equivalent to an
+    address-bar entry at the HTTP level.  organic_navigate does NOT simulate address-bar
+    typing; it simulates organic search arrival, which is the humanly common path and
+    produces the referrer chain that matters.
+
+    Parameters:
+        url   — the destination URL to arrive at.
+        via   — search engine to use: "google" (default) or "bing".
+
+    Behaviour:
+        1. Ensure a live browser session (calls _require_alive_browser).
+        2. Navigate to the search engine homepage via _do_navigate_session (sets
+           Referer chain from a neutral starting point).
+        3. Build a search query from the destination URL (hostname + path keywords).
+        4. Fill the search box and submit.
+        5. Wait for results, then snapshot the page.
+        6. Find the first result link whose href contains the target hostname.
+        7. Click it via click_element (human_click path) — this is a genuine
+           click-initiated navigation, producing the correct cross-site Referer +
+           Sec-Fetch-Site:cross-site headers in the request to the destination.
+        8. Wait for navigation + random_delay, then snapshot.
+
+    Fallback (weaker — Sec-Fetch-Site stays none):
+        If no matching result is found OR the click fails to navigate to the target
+        domain, fall back to page.goto(url, referer=search_engine_homepage).
+        This injects a Referer header manually but does NOT produce Sec-Fetch-Site:
+        cross-site (CDP cannot set that transport-level header).  Honest trade-off:
+        it is better than a bare goto but weaker than a genuine click-through.
+        fallback=True is reported in the return dict so callers can observe which path fired.
+
+    Returns:
+        {url, title, page_type, input_count, button_count,
+         via, organic: bool, fallback: bool, fallback_reason: str | null, error: str | null}
+
+    NOTE: adding this tool = MCP schema change — requires a Claude Code restart on the
+    user's machine to expose it in the active session.
+    """
+    err = await _require_alive_browser()
+    if err:
+        return err
+
+    # Function-local imports (frozen-safe — no import-time FS reads)
+    from urllib.parse import urlparse as _urlparse, quote_plus as _qplus
+    from applicator.human_behavior import random_delay as _rdelay
+
+    via = (via or "google").lower().strip()
+    if via == "bing":
+        engine_home = "https://www.bing.com/"
+        search_url_tmpl = "https://www.bing.com/search?q={q}"
+        input_sel = "input[name='q'], input#sb_form_q"
+    else:
+        # Default: Google
+        engine_home = "https://www.google.com/"
+        search_url_tmpl = "https://www.google.com/search?q={q}"
+        input_sel = "input[name='q'], textarea[name='q']"
+
+    parsed = _urlparse(url)
+    hostname = parsed.netloc or url
+    # Build a human-style query: hostname + the first meaningful path segment
+    path_parts = [p for p in (parsed.path or "").split("/") if p]
+    query_hint = " ".join(path_parts[:2]) if path_parts else ""
+    query = f"{hostname} {query_hint}".strip() if query_hint else hostname
+    encoded_q = _qplus(query)
+    search_full_url = search_url_tmpl.format(q=encoded_q)
+
+    fallback = False
+    fallback_reason = None
+
+    try:
+        # Step 1: go to search engine home (establishes a neutral session origin)
+        await _do_navigate_session(engine_home)
+
+        # Step 2: navigate directly to the search results page (one goto on the
+        # search engine's own domain → same-site nav, Sec-Fetch-Site:same-origin)
+        await _do_navigate_session(search_full_url)
+        await _rdelay(1.0, 2.0)
+
+        # Step 3: snapshot, find the result link for the target hostname
+        snap = await _pa.snapshot()
+
+        # Scan links in the snapshot for the target hostname
+        target_host = hostname.lstrip("www.").lower()
+        result_selector = None
+
+        # Try to find a matching link via Playwright locator (fastest path)
+        try:
+            # Google result links: a[jsname], a[data-ved] — but the most portable
+            # selector is simply any <a> whose href contains the target hostname.
+            # Patchright locators accept :has-text and attribute substrings.
+            locator = _page.locator(f"a[href*='{target_host}']:not([href*='google']):not([href*='bing'])")
+            count = await locator.count()
+            if count > 0:
+                # Use the first visible, non-ad result
+                for i in range(min(count, 8)):
+                    try:
+                        href = await locator.nth(i).get_attribute("href", timeout=2000)
+                        if href and target_host in href.lower():
+                            # Build a CSS selector that Playwright can click reliably
+                            result_selector = f"a[href='{href}']"
+                            break
+                    except Exception:
+                        continue
+        except Exception:
+            pass
+
+        if result_selector:
+            # Step 4: genuine human click → cross-site nav with correct Referer +
+            # Sec-Fetch-Site:cross-site headers reaching the destination.
+            try:
+                click_result = await click_element(selector=result_selector)
+                if not click_result.get("clicked"):
+                    raise RuntimeError(f"click_element returned clicked=False: {click_result}")
+                # Wait for navigation to the target domain
+                await _rdelay(2.0, 3.5)
+                # Verify we actually ended up near the target domain
+                current_url = _page.url or ""
+                if target_host not in current_url.lower():
+                    # Click fired but didn't navigate to target — treat as fallback
+                    raise RuntimeError(
+                        f"click navigated to {current_url!r}, not {target_host!r}"
+                    )
+            except Exception as _click_err:
+                fallback = True
+                fallback_reason = f"result-click failed: {_click_err!s:.200}"
+        else:
+            fallback = True
+            fallback_reason = f"no matching result link found for {target_host!r} on {via} results page"
+
+        if fallback:
+            # Fallback: goto with manual Referer header injection.
+            # Sec-Fetch-Site remains 'none' (CDP cannot set transport-level headers) —
+            # weaker than a genuine click-through but better than a bare goto.
+            logger.warning(
+                "organic_navigate: falling back to goto+referer for %s (%s)",
+                url, fallback_reason,
+            )
+            await _page.goto(
+                url,
+                wait_until="domcontentloaded",
+                timeout=30_000,
+                referer=engine_home,
+            )
+            await _rdelay(1.0, 2.0)
+            # Sync session state (cookies, adapter) after fallback goto
+            from applicator.form_adapters import get_adapter as _get_adapter
+            global _last_url, _adapter
+            _last_url = url
+            _adapter = _get_adapter(url)
+            try:
+                await _snapshot_cookies_to_disk()
+            except Exception:
+                pass
+
+        snap = await _pa.snapshot()
+        return {
+            "url": snap.url,
+            "title": snap.title,
+            "page_type": snap.page_type,
+            "input_count": len(snap.inputs),
+            "button_count": len(snap.buttons),
+            "via": via,
+            "organic": not fallback,
+            "fallback": fallback,
+            "fallback_reason": fallback_reason,
+            "error": None,
+        }
+
+    except Exception as e:
+        return {
+            "url": url,
+            "title": "",
+            "page_type": "",
+            "input_count": 0,
+            "button_count": 0,
+            "via": via,
+            "organic": False,
+            "fallback": True,
+            "fallback_reason": None,
+            "error": str(e)[:500],
+        }
 
 
 # ============================================================================
@@ -5689,6 +8892,25 @@ async def set_default_profile(name: str) -> dict:
 _network_log: list = []
 _network_log_listener = None
 
+# W3P4: Passive monotonic request counter — driver-side only, no payload capture.
+# Reuses the page "request" event (same as _network_log_handler) but maintains a
+# SEPARATE always-on counter so P0's on_call_tool can detect a submit click that
+# fired ZERO network requests (bug 20 subset: silent dead click on submit).
+# Cost: one integer increment per request, ~50 ns each.  The counter itself is
+# unconditional once wired; the no_request_fired SIGNAL only surfaces through P0's
+# flag-gated drain (ENTERJOBS_SIDE_EFFECTS=1 required to see it in side_effects).
+# BEFOREUNLOAD-safe: a navigation IS a request → increments the counter, not a
+# false no_request signal.  Does NOT touch or alter the opt-in network_log tools.
+_req_counter: int = 0          # monotonic; never reset (delta matters, not absolute)
+_req_counter_wired: bool = False  # True once the listener is on the current page
+
+
+def _req_counter_handler(request) -> None:
+    """Increment the passive request counter.  Registered on page 'request' event.
+    Near-zero cost: one global int write per network request, no payload read."""
+    global _req_counter
+    _req_counter += 1
+
 
 async def _network_log_handler(request) -> None:
     """Internal — append request metadata to _network_log."""
@@ -5724,7 +8946,7 @@ async def network_log_start() -> dict:
     Returns: {started: bool, was_already_started: bool, error: str | null}
     """
     global _network_log, _network_log_listener
-    err = _require_alive_browser()
+    err = await _require_alive_browser()
     if err:
         return err
     if _network_log_listener is not None:
@@ -5750,7 +8972,7 @@ async def network_log_drain(url_filter: str = None, method_filter: str = None) -
     Returns: {requests: list, count: int, error: str | null}
     """
     global _network_log, _network_log_listener
-    err = _require_alive_browser()
+    err = await _require_alive_browser()
     if err:
         return err
     try:
@@ -5793,7 +9015,7 @@ async def upload_file_drag_drop(
 
     Returns: {dispatched, file_name, file_size, error}
     """
-    err = _require_alive_browser()
+    err = await _require_alive_browser()
     if err:
         return err
     if not os.path.exists(file_path):
@@ -5884,7 +9106,7 @@ async def upload_file_via_xhr(
 
     Returns: {status, body (first 4000 chars), headers, error}
     """
-    err = _require_alive_browser()
+    err = await _require_alive_browser()
     if err:
         return err
     if not os.path.exists(file_path):
@@ -6025,13 +9247,25 @@ async def upload_file_smart(
       tier1_error, tier2_error, tier3_error, tier4_error
     }
     """
-    err = _require_alive_browser()
+    err = await _require_alive_browser()
     if err:
         return err
+
+    # V5: capture current page URL at the start of upload_file_smart.
+    # The upload is a success moment — the page is on the ATS form at this point.
+    try:
+        if _page is not None:
+            _url_now = _page.url or ""
+            if _url_now:
+                _v5_flow_urls.add(_url_now)
+    except Exception:
+        pass
 
     import time
     start = time.monotonic()
     tier1_err = tier2_err = tier3_err = tier4_err = "not_attempted"
+    # PL-6: sample health pre-upload so memory state is on disk before a heavy op
+    _sample_health("upload_pre", {"kind": kind})
 
     # Tier 1: set_input_files + change event
     if input_selector:
@@ -6113,6 +9347,9 @@ async def upload_file_smart(
     else:
         tier4_err = "no trigger_selector provided"
 
+    # PL-6: sample health post-upload (all tiers exhausted) — captures state at failure
+    _sample_health("upload_post_failed", {"kind": kind,
+                   "elapsed_ms": str(int((time.monotonic() - start) * 1000))})
     return {
         "uploaded": False, "tier": 0, "method": "none",
         "elapsed_ms": int((time.monotonic() - start) * 1000),

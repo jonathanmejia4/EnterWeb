@@ -25,19 +25,38 @@ if str(_JOB_SEARCH_DIR) not in sys.path:
 
 
 def load_profile_answers() -> dict:
-    """Load the user's profile answers from YAML."""
-    profile_path = _JOB_SEARCH_DIR / "profile_answers.yml"
-    if not profile_path.exists():
+    """Load the user's profile answers from YAML (profile_dir(): repo in dev, app-data when packaged).
+    Reading the bundle dir would always FileNotFoundError on installs and abort form-fill (auto_apply
+    calls this unconditionally) — same profile_path() fix already applied to load_config()."""
+    try:
+        import sys as _s
+        _m = str(_JOB_SEARCH_DIR / "mcp_server")
+        if _m not in _s.path:
+            _s.path.insert(0, _m)
+        from app_paths import profile_path
+        answers_path = profile_path("profile_answers.yml")
+    except Exception:
+        answers_path = _JOB_SEARCH_DIR / "profile_answers.yml"
+    if not answers_path.exists():
         raise FileNotFoundError(
             "Profile not found. Run /setup-profile first to create profile_answers.yml"
         )
-    with open(profile_path, encoding="utf-8") as f:
+    with open(answers_path, encoding="utf-8") as f:
         return yaml.safe_load(f) or {}
 
 
 def load_config() -> dict:
-    """Load the user's config.yml for standard profile fields."""
-    config_path = _JOB_SEARCH_DIR / "config.yml"
+    """Load the user's config.yml for standard profile fields (profile_dir(): repo in dev,
+    app-data when packaged; repo fallback)."""
+    try:
+        import sys as _s
+        _m = str(_JOB_SEARCH_DIR / "mcp_server")
+        if _m not in _s.path:
+            _s.path.insert(0, _m)
+        from app_paths import profile_path
+        config_path = profile_path("config.yml")
+    except Exception:
+        config_path = _JOB_SEARCH_DIR / "config.yml"
     if not config_path.exists():
         return {}
     with open(config_path, encoding="utf-8") as f:

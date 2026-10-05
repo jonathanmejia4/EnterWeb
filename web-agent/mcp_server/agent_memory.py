@@ -30,6 +30,33 @@ try:
 except ImportError:  # imported as mcp_server.agent_memory
     from mcp_server.app_paths import profile_dir
 
+# ---------------------------------------------------------------------------
+# Credential-pattern guard (KR2 — defense-in-depth sink guard)
+# Wave-1 W1k already blocks the `remember` MCP tool at the PreToolUse-hook
+# layer (run_json.py).  This hardens write_memory ITSELF so a caller that
+# bypasses the hook cannot store ATS credentials in agent memory.
+# Pattern: any body that looks like a stored secret (password/secret/token/
+# api_key/credential keyword followed by a value, or bearer-token form).
+# A normal preference note ("keep cover letters under 150 words") won't match.
+# ---------------------------------------------------------------------------
+_CREDENTIAL_PATTERN = re.compile(
+    r"""
+    (?:
+        # keyword=value  or  keyword: value  patterns
+        (?:password|passwd|secret|token|api[_\s]?key|apikey
+           |credential|auth[_\s]?key|access[_\s]?key|private[_\s]?key
+           |client[_\s]?secret|bearer)
+        \s*[:=]\s*\S
+    )
+    |
+    (?:
+        # bare bearer token header form
+        Bearer\s+[A-Za-z0-9\-_]{8,}
+    )
+    """,
+    re.IGNORECASE | re.VERBOSE,
+)
+
 _VALID_TYPES = ("user", "feedback", "project", "reference")
 _INDEX_NAME = "MEMORY.md"
 _INDEX_HEADER = "# EnterJobs Agent Memory — how this candidate likes applications done\n"
@@ -119,13 +146,32 @@ def read_index() -> str:
 
 
 def write_memory(name: str, description: str, body: str, type: str = "feedback") -> dict:
-    """Create/overwrite a memory file + refresh the index. Returns {name, slug, path, type, action}."""
+    """Create/overwrite a memory file + refresh the index. Returns {name, slug, path, type, action}.
+
+    Defense-in-depth sink guard (KR2): any body that matches a stored-credential
+    pattern (password/secret/token/api_key/bearer-token form) is REJECTED here,
+    independent of the PreToolUse-hook layer in run_json.py.  Normal preference
+    notes are not affected.
+    """
+    # --- credential-pattern guard -------------------------------------------
+    body_text = (body or "").strip()
+    if _CREDENTIAL_PATTERN.search(body_text):
+        return {
+            "action": "refused",
+            "refused": True,
+            "reason": (
+                "write_memory sink guard: body matches a stored-credential pattern "
+                "(password/secret/token/api_key/bearer). "
+                "ATS credentials must not be persisted in agent memory."
+            ),
+        }
+    # ------------------------------------------------------------------------
     mtype = type if type in _VALID_TYPES else "feedback"
     slug = _slugify(name)
     path = _memory_dir() / f"{slug}.md"
     action = "updated" if path.exists() else "created"
     fm = (f"---\nname: {slug}\ndescription: {(description or '').strip()}\n"
-          f"metadata:\n  type: {mtype}\n---\n\n{(body or '').strip()}\n")
+          f"metadata:\n  type: {mtype}\n---\n\n{body_text}\n")
     path.write_text(fm, encoding="utf-8")
     _rebuild_index()
     return {"name": name, "slug": slug, "path": str(path), "type": mtype, "action": action}

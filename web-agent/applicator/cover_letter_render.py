@@ -24,7 +24,18 @@ import html as _html
 import logging
 import sys
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
+
+# ── _render_browser import (R0 helper — channel=chrome → msedge → bundled) ──
+# resume-builder/ is a sibling of applicator/ (both under job-search/).
+_RB_DIR = str(Path(__file__).resolve().parent.parent / "resume-builder")
+if _RB_DIR not in sys.path:
+    sys.path.insert(0, _RB_DIR)
+try:
+    from _render_browser import launch_render_browser as _launch_render_browser  # type: ignore
+    _HAS_RENDER_BROWSER = True
+except ImportError:
+    _HAS_RENDER_BROWSER = False
 
 logger = logging.getLogger(__name__)
 
@@ -71,11 +82,26 @@ def _load_profile_for_signature(md_path: Path) -> Optional[dict]:
 
     def _try_load(p: Path) -> Optional[dict]:
         try:
-            with p.open() as f:
+            with p.open(encoding="utf-8") as f:
                 data = yaml.safe_load(f) or {}
             return data.get("profile") or None
         except Exception:
             return None
+
+    # Packaged-app first: the user's config.yml lives in profile_dir() (no job-search dir on disk).
+    try:
+        import sys as _s
+        _m = str(Path(__file__).resolve().parent.parent / "mcp_server")
+        if _m not in _s.path:
+            _s.path.insert(0, _m)
+        from app_paths import profile_path
+        _cfg = profile_path("config.yml")
+        if _cfg.exists():
+            profile = _try_load(_cfg)
+            if profile:
+                return profile
+    except Exception:
+        pass
 
     seen = set()
     search_starts = [md_path.parent, Path.cwd(), Path(__file__).parent]
@@ -167,6 +193,79 @@ def _md_to_html_body(md: str) -> str:
     return "\n".join(escaped_paragraphs)
 
 
+async def _launch_browser_for_render(p: Any) -> Any:
+    """Launch the best available browser for cover-letter PDF rendering.
+
+    Mirrors the R0 ``launch_render_browser`` channel ladder but uses the
+    *async* Playwright API (``await p.chromium.launch(...)``), which the
+    sync helper cannot drive from inside an async context.
+
+    Fallback order: channel=RESUME_RENDER_CHANNEL (default "chrome") →
+    channel="msedge" → bundled Chromium (ensure_browser() first if available).
+    Falls back to bare ``p.chromium.launch()`` when the helper module could
+    not be imported, preserving the original behavior.
+    """
+    import os as _os
+
+    # Honour the same env var the R0 helper uses.
+    preferred = _os.getenv("RESUME_RENDER_CHANNEL", "chrome").strip().lower()
+    if preferred in ("", "none", "0", "false"):
+        preferred = None
+
+    channel_timeout = int(_os.getenv("RESUME_RENDER_CHANNEL_TIMEOUT_MS", "12000"))
+
+    if not _HAS_RENDER_BROWSER:
+        # Original bare path — unchanged capability.
+        return await p.chromium.launch(headless=True, timeout=10_000)
+
+    errors: list[str] = []
+
+    # Strategy 1: preferred channel (default "chrome")
+    if preferred:
+        try:
+            return await p.chromium.launch(
+                headless=True, channel=preferred, timeout=channel_timeout
+            )
+        except Exception as exc:
+            errors.append(f"channel={preferred}: {exc}")
+            logger.debug("_launch_browser_for_render: %s — trying msedge", errors[-1])
+
+    # Strategy 2: msedge
+    if preferred != "msedge":
+        try:
+            return await p.chromium.launch(
+                headless=True, channel="msedge", timeout=channel_timeout
+            )
+        except Exception as exc:
+            errors.append(f"channel=msedge: {exc}")
+            logger.debug("_launch_browser_for_render: %s — trying bundled chromium", errors[-1])
+
+    # Strategy 3: ensure_browser() then bundled Chromium
+    try:
+        _launch_render_browser  # noqa: B018 — confirms R0 imported; use its ensure_browser side-channel
+        # Re-use browser_setup via the already-imported module's internal loader.
+        import importlib as _imp
+        _rbb = _imp.import_module("_render_browser")
+        bs = _rbb._load_browser_setup()  # type: ignore[attr-defined]
+        if bs is not None:
+            try:
+                bs.ensure_browser()
+            except Exception as exc:
+                logger.warning("_launch_browser_for_render: ensure_browser() failed: %s", exc)
+    except Exception:
+        pass
+
+    try:
+        return await p.chromium.launch(headless=True, timeout=channel_timeout * 2)
+    except Exception as exc:
+        errors.append(f"chromium: {exc}")
+
+    raise RuntimeError(
+        "_launch_browser_for_render: all launch strategies failed.\n"
+        + "\n".join(f"  • {e}" for e in errors)
+    )
+
+
 async def _render(html_path: Path, pdf_path: Path, timeout_ms: int = 15_000) -> None:
     try:
         from playwright.async_api import async_playwright
@@ -174,10 +273,10 @@ async def _render(html_path: Path, pdf_path: Path, timeout_ms: int = 15_000) -> 
         from patchright.async_api import async_playwright  # type: ignore
 
     async with async_playwright() as p:
-        browser = await p.chromium.launch(headless=True)
+        browser = await _launch_browser_for_render(p)
         page = await browser.new_page()
         await page.emulate_media(media="print")
-        await page.goto(f"file://{html_path.resolve()}",
+        await page.goto(html_path.resolve().as_uri(),
                         wait_until="networkidle", timeout=timeout_ms)
         await page.pdf(path=str(pdf_path), format="Letter", print_background=True)
         await browser.close()

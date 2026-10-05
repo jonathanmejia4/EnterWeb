@@ -155,7 +155,7 @@ def _read_meta(name: str):
     p = _meta_path(name)
     if p.exists():
         try:
-            return json.loads(p.read_text())
+            return json.loads(p.read_text(encoding="utf-8"))
         except Exception:
             return None
     return None
@@ -165,7 +165,7 @@ def _write_cache(name: str, content_md: str, version: str) -> None:
     if _ephemeral_on():
         # Per-process secure temp only — NO .json metadata (so no TTL reuse), 0600, wiped at exit.
         p = _ephemeral_dir() / f"{name}.md"
-        p.write_text(content_md)
+        p.write_text(content_md, encoding="utf-8")
         try:
             os.chmod(p, 0o600)
         except Exception:
@@ -173,14 +173,14 @@ def _write_cache(name: str, content_md: str, version: str) -> None:
         _EPHEMERAL_FILES.add(str(p))
         return
     _CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    _md_path(name).write_text(content_md)
-    _meta_path(name).write_text(json.dumps({"version": version, "fetched_at": time.time()}))
+    _md_path(name).write_text(content_md, encoding="utf-8")
+    _meta_path(name).write_text(json.dumps({"version": version, "fetched_at": time.time()}), encoding="utf-8")
 
 
 def _result(name: str, version: str, source: str, **extra) -> dict:
     """Small dict (no body) pointing at the cached .md the caller should Read()."""
     p = _md_path(name)
-    text = p.read_text() if p.exists() else ""
+    text = p.read_text(encoding="utf-8") if p.exists() else ""
     out = {
         "name": name,
         "version": version,

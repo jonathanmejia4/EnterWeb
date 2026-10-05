@@ -19,6 +19,24 @@ from typing import Optional
 
 logger = logging.getLogger(__name__)
 
+_JOB_SEARCH_DIR = Path(__file__).parent.parent
+
+
+def _config_path() -> Path:
+    """config.yml under profile_dir() (repo in dev, app-data when packaged), repo fallback.
+    config.yml is per-user state written by setup-profile; repo-relative would miss the user's
+    CAPSOLVER key on a packaged install."""
+    try:
+        import sys as _s
+        _m = str(_JOB_SEARCH_DIR / "mcp_server")
+        if _m not in _s.path:
+            _s.path.insert(0, _m)
+        from app_paths import profile_path
+        return profile_path("config.yml")
+    except Exception:
+        return _JOB_SEARCH_DIR / "config.yml"
+
+
 CAPSOLVER_API_URL = "https://api.capsolver.com"
 POLL_INTERVAL = 2  # seconds between result polls
 MAX_POLLS = 60  # 2 minutes max wait
@@ -30,12 +48,13 @@ class CaptchaSolver:
     def __init__(self, api_key: Optional[str] = None):
         self.api_key = api_key or os.environ.get("CAPSOLVER_API_KEY")
         if not self.api_key:
-            # Fallback: read from job-search/config.yml
+            # Fallback: read from the per-user config.yml (profile_dir() — repo in dev,
+            # app-data when packaged; repo-relative misses the user's key on installs).
             try:
                 import yaml
-                config_path = Path(__file__).parent.parent / "config.yml"
+                config_path = _config_path()
                 if config_path.exists():
-                    with open(config_path) as f:
+                    with open(config_path, encoding="utf-8") as f:
                         config = yaml.safe_load(f) or {}
                     self.api_key = config.get("capsolver_api_key", "") or ""
             except Exception:

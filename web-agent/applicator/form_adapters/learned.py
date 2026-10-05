@@ -26,8 +26,39 @@ from .base import BaseFormAdapter
 
 logger = logging.getLogger(__name__)
 
-# Local cache directory (gitignored — contains per-user ephemeral data)
-FORM_MAPS_DIR = Path(__file__).parent.parent.parent / "form_maps"
+# Local cache directory — WRITABLE per-user (data_dir(): repo in dev, app-data when packaged). The
+# bundle dir is read-only, so anchoring to Path(__file__) silently disabled the form-map cache on every
+# install → every apply re-ran the expensive vision form-mapping. Repo fallback keeps dev identical.
+def _form_maps_dir() -> Path:
+    try:
+        import sys as _s
+        _m = str(Path(__file__).resolve().parent.parent.parent / "mcp_server")
+        if _m not in _s.path:
+            _s.path.insert(0, _m)
+        from app_paths import data_dir
+        return data_dir() / "form_maps"
+    except Exception:
+        return Path(__file__).parent.parent.parent / "form_maps"
+
+
+FORM_MAPS_DIR = _form_maps_dir()
+
+
+# Screenshots dir — WRITABLE per-user (screenshots_dir(): repo .session_cache in dev, app-data when
+# packaged). The bundle dir is read-only, so anchoring to Path(__file__) + os.makedirs raised on every
+# packaged install. Repo fallback keeps dev identical. Mirrors _form_maps_dir() above.
+def _screenshots_dir() -> Path:
+    try:
+        import sys as _s
+        _m = str(Path(__file__).resolve().parent.parent.parent / "mcp_server")
+        if _m not in _s.path:
+            _s.path.insert(0, _m)
+        from app_paths import screenshots_dir
+        return screenshots_dir()
+    except Exception:
+        d = Path(__file__).parent.parent.parent / "screenshots"
+        d.mkdir(parents=True, exist_ok=True)
+        return d
 
 # Cache TTL: 7 days — after this, re-fetch from API (other users may have enriched it)
 CACHE_TTL_SECONDS = 7 * 24 * 3600
@@ -87,7 +118,7 @@ class LearnedFormAdapter(BaseFormAdapter):
         local_path = FORM_MAPS_DIR / f"{domain}.json"
         if local_path.exists():
             try:
-                data = json.loads(local_path.read_text())
+                data = json.loads(local_path.read_text(encoding="utf-8"))
                 fetched_at = data.get("fetched_at", "")
                 if fetched_at:
                     ts = datetime.fromisoformat(fetched_at.replace("Z", "+00:00"))
@@ -116,7 +147,7 @@ class LearnedFormAdapter(BaseFormAdapter):
         # 3. Stale local cache is better than nothing (if API failed)
         if local_path.exists():
             try:
-                data = json.loads(local_path.read_text())
+                data = json.loads(local_path.read_text(encoding="utf-8"))
                 if data.get("fields"):
                     logger.debug("Learned: using stale local map for %s (API unavailable)", domain)
                     return data
@@ -174,7 +205,7 @@ class LearnedFormAdapter(BaseFormAdapter):
             FORM_MAPS_DIR.mkdir(parents=True, exist_ok=True)
             local_path = FORM_MAPS_DIR / f"{domain}.json"
             data["fetched_at"] = datetime.now(timezone.utc).isoformat()
-            local_path.write_text(json.dumps(data, indent=2))
+            local_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
         except Exception as e:
             logger.debug("Learned: failed to write local cache for %s: %s", domain, e)
 
@@ -365,13 +396,8 @@ class LearnedFormAdapter(BaseFormAdapter):
 
     async def screenshot(self, page) -> str:
         """Screenshot the form."""
-        screenshots_dir = os.path.join(
-            os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
-            "screenshots",
-        )
-        os.makedirs(screenshots_dir, exist_ok=True)
         path = os.path.join(
-            screenshots_dir,
+            str(_screenshots_dir()),
             f"learned_prefill_{int(time.time())}.png",
         )
         await page.screenshot(path=path, full_page=True)

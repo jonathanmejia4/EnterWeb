@@ -259,9 +259,15 @@ def evaluate_audit(probe: dict, typing: list | None = None,
     arch = p.get("ch_arch")
     if rend and arch:
         apple = "Apple" in str(rend)
-        arch_ok = (apple == (arch == "arm"))
+        if ua_mac is False:
+            # Non-mac UA: arm + a non-Apple GPU is genuine (e.g. Raspberry Pi = arm + Broadcom V3D,
+            # Windows-on-ARM = arm + Qualcomm Adreno). Only an Apple GPU off-mac is a contradiction.
+            arch_ok = not apple
+        else:
+            arch_ok = (apple == (arch == "arm"))
         checks.append(_check("webgl_arch_agree", arch_ok, {"renderer": rend, "arch": arch}, HARD,
-                             "GPU vendor must match CPU architecture (Apple GPU <-> arm64)"))
+                             "GPU vendor must match CPU architecture (mac: Apple GPU <-> arm64; "
+                             "elsewhere: no Apple GPU)"))
 
     # ---- CDP / automation leak globals ----
     checks.append(_check("no_cdc_main", len(p.get("cdc_main", []) or []) == 0, p.get("cdc_main"), HARD,

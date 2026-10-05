@@ -11,10 +11,28 @@ No login required (Tier A) — runs fully headless.
 import logging
 import os
 import time
+from pathlib import Path
 
 from .base import BaseFormAdapter
 
 logger = logging.getLogger(__name__)
+
+
+# Screenshots dir — WRITABLE per-user (screenshots_dir(): repo .session_cache in dev, app-data when
+# packaged). The bundle dir is read-only, so anchoring to Path(__file__) + os.makedirs raised on every
+# packaged install. Repo fallback keeps dev identical. Mirrors learned.py's _form_maps_dir() pattern.
+def _screenshots_dir() -> Path:
+    try:
+        import sys as _s
+        _m = str(Path(__file__).resolve().parent.parent.parent / "mcp_server")
+        if _m not in _s.path:
+            _s.path.insert(0, _m)
+        from app_paths import screenshots_dir
+        return screenshots_dir()
+    except Exception:
+        d = Path(__file__).parent.parent.parent / "screenshots"
+        d.mkdir(parents=True, exist_ok=True)
+        return d
 
 
 class LeverFormAdapter(BaseFormAdapter):
@@ -327,13 +345,8 @@ class LeverFormAdapter(BaseFormAdapter):
 
     async def screenshot(self, page) -> str:
         """Screenshot the completed Lever form."""
-        screenshots_dir = os.path.join(
-            os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
-            "screenshots",
-        )
-        os.makedirs(screenshots_dir, exist_ok=True)
         path = os.path.join(
-            screenshots_dir,
+            str(_screenshots_dir()),
             f"lever_prefill_{int(time.time())}.png",
         )
         await page.screenshot(path=path, full_page=True)

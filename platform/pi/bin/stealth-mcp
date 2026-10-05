@@ -1,0 +1,32 @@
+#!/bin/sh
+# Start the EnterWeb stealth-browser MCP server (stdio) on a Raspberry Pi / arm64 Linux desktop.
+#
+#   stealth-mcp [PROJECT_DIR]
+#
+# PROJECT_DIR = the project wired by install.sh (holds web-agent/ and arsenal/). Defaults to
+# $ENTERWEB_PROJECT, else the current directory (Claude Code starts stdio servers in the project root).
+# No TCP port is opened: MCP speaks JSON-RPC over stdin/stdout, so it can also be driven from
+# another machine over SSH:   ssh <user>@<pi-host> /path/to/EnterWeb/platform/pi/bin/stealth-mcp /path/to/project
+# The browser window it drives shows on the Pi's own display.
+HERE="$(cd "$(dirname "$0")" && pwd)"                 # <EnterWeb>/platform/pi/bin
+ENTERWEB="$(cd "$HERE/../../.." && pwd)"              # <EnterWeb>
+PROJECT="${1:-${ENTERWEB_PROJECT:-$PWD}}"
+[ -f "$PROJECT/web-agent/mcp_server/launch.py" ] || {
+  echo "stealth-mcp: $PROJECT/web-agent/mcp_server/launch.py not found (pass the project dir)" >&2; exit 1; }
+export PATH="$HERE:$PATH"                             # chrome_locator finds the google-chrome shim first
+export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-0}"
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+export STEALTH_PROFILE_POOL_SIZE="${STEALTH_PROFILE_POOL_SIZE:-1}"   # one persistent profile (shared with pi-browser)
+export BROWSER_ENGINE="${BROWSER_ENGINE:-patchright}"
+export BROWSER_CHANNEL="${BROWSER_CHANNEL:-chrome}"
+export BROWSER_VISIBLE="${BROWSER_VISIBLE:-1}"
+export SNAPSHOT_V2="${SNAPSHOT_V2:-1}"
+export ARSENAL_LOCAL="${ARSENAL_LOCAL:-1}"
+export PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+PY="${ENTERWEB_PYTHON:-}"
+[ -n "$PY" ] || { [ -x "$ENTERWEB/.venv-pi/bin/python" ] && PY="$ENTERWEB/.venv-pi/bin/python"; }
+[ -n "$PY" ] || PY=python3
+LOG="$PROJECT/web-agent/.session_cache/stealth-mcp.log"
+mkdir -p "$(dirname "$LOG")"
+cd "$PROJECT" || exit 1
+exec "$PY" web-agent/mcp_server/launch.py 2>>"$LOG"

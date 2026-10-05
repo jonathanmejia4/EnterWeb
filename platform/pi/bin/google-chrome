@@ -1,0 +1,19 @@
+#!/bin/sh
+# pi-browser Chromium shim (Pi OS trixie, arm64, labwc/Wayland).
+# Google Chrome has no Linux-arm64 build, so this shim is what Patchright's
+# real-Chrome resolver (browser_setup.real_chrome_path -> `google-chrome` on PATH)
+# finds. It execs Pi OS's Chromium binary DIRECTLY (not the /usr/bin/chromium
+# wrapper) so the wrapper's --load-extension / --force-renderer-accessibility /
+# --enable-remote-extensions flags are NOT added to the stealth browser.
+# exec keeps the same PID and the CDP pipe fds (3/4) Patchright passes in.
+# Debian's public Chromium API keys (avoids the "missing API keys" infobar);
+# read at runtime from the distro file, never copied here.
+[ -r /etc/chromium.d/apikeys ] && . /etc/chromium.d/apikeys
+export CHROME_DESKTOP=pi-browser.desktop
+exec /usr/lib/chromium/chromium \
+  --ozone-platform=wayland \
+  --use-angle=gles \
+  --password-store=basic \
+  --enable-wayland-ime --wayland-text-input-version=3 \
+  --force-dark-mode \
+  "$@"

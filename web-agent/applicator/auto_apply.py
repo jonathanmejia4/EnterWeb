@@ -29,20 +29,150 @@ from typing import Optional
 
 logger = logging.getLogger(__name__)
 
+# Timeout exceptions for bounded navigation waits. The default Chromium engine
+# here is Patchright, and patchright._impl._errors.TimeoutError is NOT a subclass
+# of playwright's TimeoutError (issubclass == False) — they only share
+# builtins.Exception. Catching just one class lets the other propagate uncaught
+# on the exact slow/flaky/SPA pages these bounded waits exist to survive. So we
+# collect EVERY available engine's TimeoutError into a tuple and catch the tuple.
+# Fall back to a sentinel if none is importable so a missing dep can never crash
+# navigation.
+_NAV_TIMEOUTS: tuple = ()
+for _tmod in ("patchright.async_api", "playwright.async_api"):
+    try:  # pragma: no cover - import resolution
+        _mod = __import__(_tmod, fromlist=["TimeoutError"])
+        _te = getattr(_mod, "TimeoutError", None)
+        if isinstance(_te, type) and _te not in _NAV_TIMEOUTS:
+            _NAV_TIMEOUTS += (_te,)
+    except Exception:  # pragma: no cover
+        pass
+if not _NAV_TIMEOUTS:  # pragma: no cover - neither engine importable
+    class _NavTimeoutSentinel(Exception):
+        """Fallback when no engine is available; bounded waits degrade safely."""
+    _NAV_TIMEOUTS = (_NavTimeoutSentinel,)
+# Backwards-compatible alias (some call sites / tests may reference it). Bound to
+# the playwright class when present, else the first available timeout type.
+PlaywrightTimeout = _NAV_TIMEOUTS[-1]
+
 # --- Path setup ---
 _APPLICATOR_DIR = Path(__file__).parent
 _JOB_SEARCH_DIR = _APPLICATOR_DIR.parent
+_RESUME_BUILDER_DIR = _JOB_SEARCH_DIR / "resume-builder"
 
 # Add job-search root so cross-directory imports resolve
 if str(_JOB_SEARCH_DIR) not in sys.path:
     sys.path.insert(0, str(_JOB_SEARCH_DIR))
 
-APPLY_LOG_PATH = _JOB_SEARCH_DIR / ".apply_log.json"
+# Add resume-builder/ so _render_browser.py (R0 helper) is importable
+if str(_RESUME_BUILDER_DIR) not in sys.path:
+    sys.path.insert(0, str(_RESUME_BUILDER_DIR))
+
+# R0 render-browser helper — shared channel-fallback ladder (chrome → msedge → bundled).
+# Imported at module level so py_compile + import checks pass without a live Playwright.
+try:
+    from _render_browser import launch_render_browser as _launch_render_browser_sync
+    _HAS_RENDER_BROWSER = True
+except ImportError:
+    _launch_render_browser_sync = None  # type: ignore[assignment]
+    _HAS_RENDER_BROWSER = False
+
+
+async def _launch_render_browser_async(p, **opts):
+    """Async shim: drives the R0 launch_render_browser channel ladder with await.
+
+    R0's launch_render_browser() uses the synchronous Playwright API
+    (p.chromium.launch without await); auto_apply.py uses async_playwright where
+    every launch is a coroutine.  This shim replicates the same fallback order
+    (preferred-channel → msedge → bundled Chromium) using ``await``, and falls
+    back gracefully to bare ``p.chromium.launch`` when R0 is unavailable.
+
+    Preserved: the apply-flow page.pdf() submit path is unchanged — this function
+    only affects the standalone PDF-render path inside ``_generate_resume_pdf``.
+    """
+    import os
+
+    _CHANNEL_TIMEOUT_MS = int(os.getenv("RESUME_RENDER_CHANNEL_TIMEOUT_MS", "12000"))
+
+    def _preferred():
+        raw = os.getenv("RESUME_RENDER_CHANNEL", "chrome").strip().lower()
+        return None if raw in ("", "none", "0", "false") else raw
+
+    launch_kwargs = {"headless": True}
+    launch_kwargs.update(opts)
+    preferred = _preferred()
+    errors = []
+
+    if preferred:
+        try:
+            kw = dict(launch_kwargs, channel=preferred, timeout=_CHANNEL_TIMEOUT_MS)
+            browser = await p.chromium.launch(**kw)
+            logger.debug("_launch_render_browser_async: launched channel=%s", preferred)
+            return browser
+        except Exception as exc:
+            errors.append(f"channel={preferred}: {exc}")
+            logger.debug("_launch_render_browser_async: %s — trying msedge", errors[-1])
+
+    if preferred != "msedge":
+        try:
+            kw = dict(launch_kwargs, channel="msedge", timeout=_CHANNEL_TIMEOUT_MS)
+            browser = await p.chromium.launch(**kw)
+            logger.debug("_launch_render_browser_async: launched channel=msedge")
+            return browser
+        except Exception as exc:
+            errors.append(f"channel=msedge: {exc}")
+            logger.debug("_launch_render_browser_async: %s — trying bundled", errors[-1])
+
+    # Strategy 3: first-run ensure_browser() → bundled Chromium
+    try:
+        from _render_browser import _load_browser_setup
+        bs = _load_browser_setup()
+        if bs is not None:
+            try:
+                bs.ensure_browser()
+            except Exception as exc:
+                logger.warning("_launch_render_browser_async: ensure_browser() failed: %s", exc)
+                errors.append(f"ensure_browser: {exc}")
+    except ImportError:
+        pass
+
+    kw = dict(launch_kwargs)
+    kw.setdefault("timeout", _CHANNEL_TIMEOUT_MS * 2)
+    browser = await p.chromium.launch(**kw)
+    logger.debug("_launch_render_browser_async: launched bundled chromium")
+    return browser
+
+def _per_user_path(name: str):
+    """profile_dir()/<name> (repo in dev, app-data when packaged), with repo fallback."""
+    try:
+        import sys as _s
+        _m = str(_JOB_SEARCH_DIR / "mcp_server")
+        if _m not in _s.path:
+            _s.path.insert(0, _m)
+        from app_paths import profile_path
+        return profile_path(name)
+    except Exception:
+        return _JOB_SEARCH_DIR / name
+
+
+def _apply_log_path():
+    """.apply_log.json under profile_dir() (repo in dev, app-data when packaged), with repo fallback."""
+    try:
+        import sys as _s
+        _m = str(_JOB_SEARCH_DIR / "mcp_server")
+        if _m not in _s.path:
+            _s.path.insert(0, _m)
+        from app_paths import apply_log_path
+        return apply_log_path()
+    except Exception:
+        return _JOB_SEARCH_DIR / ".apply_log.json"
+
+
+APPLY_LOG_PATH = _apply_log_path()
 
 
 def get_max_daily() -> int:
     """Read max_per_day from preferences.yml at call time (SSOT). Fallback: 50."""
-    path = _JOB_SEARCH_DIR / "preferences.yml"
+    path = _per_user_path("preferences.yml")
     if not path.exists():
         return 50
     try:
@@ -131,17 +261,27 @@ def check_rate_limit() -> tuple[bool, int]:
     return remaining > 0, max(0, remaining)
 
 
-def record_application(url: str = "", company: str = "", role: str = "") -> None:
+def record_application(url: str = "", company: str = "", role: str = "", mirror: bool = True) -> None:
     """Record a submitted application in the log AND dedup ledger.
 
     Writes to both .apply_log.json (rate limiting) and .dedup_ledger.db (dedup).
+
+    Args:
+        mirror: When True (default), also invokes record_applied() to mirror the row into
+                the dedup ledger — preserving today's behaviour for all callers that don't
+                pass mirror.  When False, SKIP the record_applied() call and perform ONLY
+                the JSON rate-limit-log append.  Use mirror=False when the caller has
+                already invoked record_applied() itself (e.g. the stealth-browser MCP tool)
+                to avoid a second INSERT that doubles applications counts.
     """
-    # Write to dedup ledger (authoritative source for dedup)
-    try:
-        from evaluator.dedup_filter import record_applied
-        record_applied(url, company=company, role=role)
-    except Exception as e:
-        logger.warning("Failed to write to dedup ledger: %s", e)
+    # Write to dedup ledger (authoritative source for dedup) — skipped when mirror=False
+    # because the caller has already mirrored the rich row via record_applied().
+    if mirror:
+        try:
+            from evaluator.dedup_filter import record_applied
+            record_applied(url, company=company, role=role)
+        except Exception as e:
+            logger.warning("Failed to write to dedup ledger: %s", e)
 
     # Write to JSON log (used for rate limiting)
     log = _load_apply_log()
@@ -153,7 +293,23 @@ def record_application(url: str = "", company: str = "", role: str = "") -> None
 
 
 def detect_role_type(title: str, description: str = "") -> str:
-    """Guess the best resume role type from job title/description."""
+    """Guess the best resume role type from job title/description.
+
+    Keyword matching comes first (fast, deterministic).  When no keyword fires,
+    two non-eng rungs are tried before the bare "software" fallback:
+
+    Rung A — role_filter.classify_family: reads the profile's role_preferences.yml
+              to classify the JD into a family (engineering / sales / ops / …).
+              Non-engineering families surface a persona tag directly, so the
+              caller gets a correct persona even for ops/sales/marketing roles
+              where "software" would produce the wrong resume.
+
+    Rung B — persona-by-preferred-tag: scan the loaded personas for one whose
+              preferred_tags overlap the JD text; return the persona's first tag
+              that is also a VALID resume role.  Catches non-standard domain
+              personas (hvac, automation, robotics, electronics) not covered by
+              the keyword list above.
+    """
     text = (title + " " + description).lower()
     if any(k in text for k in ["ai", "machine learning", "ml ", "nlp", "llm"]):
         return "ai"
@@ -167,6 +323,88 @@ def detect_role_type(title: str, description: str = "") -> str:
         return "data"
     if any(k in text for k in ["mechanical", "cad", "robot", "hardware"]):
         return "mechanical"
+
+    # Rung A — role_filter family classification (non-engineering profiles)
+    try:
+        _rf_mod = str(_JOB_SEARCH_DIR / "applicator")
+        if _rf_mod not in sys.path:
+            sys.path.insert(0, _rf_mod)
+        # role_filter lives in job-search/applicator/ or job-search/
+        import importlib
+        _role_filter = None
+        for _pkg in ("role_filter",):
+            try:
+                _role_filter = importlib.import_module(_pkg)
+                break
+            except ImportError:
+                pass
+        if _role_filter is None:
+            _jsr = str(_JOB_SEARCH_DIR)
+            if _jsr not in sys.path:
+                sys.path.insert(0, _jsr)
+            _role_filter = importlib.import_module("role_filter")
+        _family = getattr(_role_filter, "classify_family", None)
+        if callable(_family):
+            fam = _family(title)   # classify_family takes title only (single arg)
+            # Map known non-eng families to their closest VALID resume role.
+            # Engineering family falls through to the persona-tag rung below.
+            _FAMILY_TO_ROLE = {
+                "sales": "software",          # closest generic; persona tag wins
+                "marketing": "software",
+                "operations": "software",
+                "finance": "software",
+                "hr": "software",
+                "design": "software",
+                "product": "fullstack",
+                "robotics": "mechanical",
+                "automation": "mechanical",
+                "hvac": "mechanical",
+                "electronics": "mechanical",
+            }
+            if fam and fam.lower() in _FAMILY_TO_ROLE:
+                logger.debug("detect_role_type: classify_family=%r → %s", fam,
+                             _FAMILY_TO_ROLE[fam.lower()])
+                return _FAMILY_TO_ROLE[fam.lower()]
+    except Exception as _e:
+        logger.debug("detect_role_type: classify_family rung failed (%s)", _e)
+
+    # Rung B — persona preferred_tags overlap with JD text
+    try:
+        _rb = str(_JOB_SEARCH_DIR / "resume-builder")
+        if _rb not in sys.path:
+            sys.path.insert(0, _rb)
+        import personas as _personas_mod
+        _VALID = {
+            "ai", "backend", "fullstack", "devops", "data",
+            "mechanical", "software", "default",
+        }
+        _words = set(text.split())
+        for _p in _personas_mod.load_personas().values():
+            for _tag in (_p.preferred_tags or []):
+                if _tag in _words or _tag in text:
+                    if _tag in _VALID:
+                        logger.debug(
+                            "detect_role_type: persona=%r tag=%r matched JD text",
+                            _p.id, _tag,
+                        )
+                        return _tag
+                    # Non-eng tag matched (e.g. 'sales', 'marketing') — the persona
+                    # is a real match but the tag isn't a buildable resume role.
+                    # Return the best valid role from this persona's preferred_tags,
+                    # or "default", rather than falling through to "software".
+                    _best = next(
+                        (t for t in (_p.preferred_tags or []) if t in _VALID),
+                        "default",
+                    )
+                    logger.debug(
+                        "detect_role_type: persona=%r non-eng tag=%r matched JD text; "
+                        "resolved to %r via persona preferred_tags",
+                        _p.id, _tag, _best,
+                    )
+                    return _best
+    except Exception as _e:
+        logger.debug("detect_role_type: persona-tag rung failed (%s)", _e)
+
     return "software"
 
 
@@ -206,12 +444,73 @@ _ROLE_TO_PERSONA = {
 }
 
 
+def _first_persona_id() -> "str | None":
+    """The candidate's PRIMARY persona — the first id in their personas.yml. Domain-agnostic
+    fallback so a non-engineering profile (sales/ops/finance) never gets a hardcoded
+    'fullstack_software_engineer' that doesn't exist in its personas.yml."""
+    try:
+        import sys as _sys
+        from pathlib import Path as _P
+        rb = str(_P(__file__).resolve().parent.parent / "resume-builder")
+        if rb not in _sys.path:
+            _sys.path.insert(0, rb)
+        import personas as _p
+        ids = list(_p.load_personas().keys())
+        return ids[0] if ids else None
+    except Exception:
+        return None
+
+
 def _resolve_persona(role: str) -> str:
-    """Map a role keyword to a persona_id from personas.yml."""
-    return _ROLE_TO_PERSONA.get(role.lower(), _ROLE_TO_PERSONA["default"])
+    """Map a role keyword to a persona_id. Profile-portable: prefer the keyword map, but if the
+    mapped persona isn't in THIS candidate's personas.yml (e.g. a sales/ops profile has no
+    'fullstack_software_engineer'), fall back to the profile's FIRST persona — never force an
+    engineering persona that doesn't exist for the candidate."""
+    mapped = _ROLE_TO_PERSONA.get((role or "").lower(), _ROLE_TO_PERSONA["default"])
+    try:
+        import sys as _sys
+        from pathlib import Path as _P
+        rb = str(_P(__file__).resolve().parent.parent / "resume-builder")
+        if rb not in _sys.path:
+            _sys.path.insert(0, rb)
+        import personas as _p
+        available = set(_p.load_personas().keys())
+        if mapped in available:
+            return mapped
+        first = _first_persona_id()
+        return first or mapped
+    except Exception:
+        return mapped
 
 
-def generate_resume_pdf(company: str, role: str = "fullstack", jd_text: Optional[str] = None) -> Optional[str]:
+def _config_resume_pages() -> int:
+    """Read the user's saved résumé page-count preference (`resume_pages`) from config.yml.
+    Returns 1 or 2, or 0 when unset/unreadable — callers fall back to the historical 2-page budget.
+    Resolves the SAME config.yml as the MCP `set_resume_pages` writer (profile_dir()/config.yml)."""
+    try:
+        _m = str(_JOB_SEARCH_DIR / "mcp_server")
+        if _m not in sys.path:
+            sys.path.insert(0, _m)
+        from app_paths import profile_dir as _profile_dir
+        cfg_path = _profile_dir() / "config.yml"
+    except Exception:
+        cfg_path = _JOB_SEARCH_DIR / "config.yml"
+    try:
+        cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+        v = cfg.get("resume_pages")
+        if isinstance(v, bool):   # bool is an int subclass — reject True/False
+            return 0
+        if isinstance(v, int) and v in (1, 2):
+            return v
+    except Exception:
+        pass
+    return 0
+
+
+def generate_resume_pdf(company: str, role: str = "fullstack", jd_text: Optional[str] = None,
+                        max_bullets: int = 0, max_experience: int = 0,
+                        max_projects: int = 0, layout: str = "",
+                        max_pages: int = 0) -> Optional[str]:
     """Generate a targeted resume PDF for a specific company/role.
 
     Runs generate_resume.py to create HTML, then Playwright/weasyprint to PDF.
@@ -233,12 +532,29 @@ def generate_resume_pdf(company: str, role: str = "fullstack", jd_text: Optional
         company: Company name (used for output filename)
         role: Role tag (e.g. 'fullstack', 'ai', 'backend') — mapped to persona
         jd_text: Optional job description text (reserved for future JD-aware path).
+        max_bullets: If >0, cap bullets per entry (--max-bullets). Else CLI default.
+        max_experience: If >0, cap EXPERIENCE entries (--max-experience). Else page-budget.
+        max_projects: If >0, cap PROJECT entries (--max-projects). Else page-budget.
+        layout: If non-empty, force a résumé layout slug (--layout). Else CLI default.
+        max_pages: If >0, page budget (--max-pages). Else the user's saved config
+                   `resume_pages` (1/2) if set, otherwise the historical "2".
     """
     import tempfile
     try:
         resume_dir = _JOB_SEARCH_DIR / "resume-builder"
-        output_dir = resume_dir / "output"
-        output_dir.mkdir(exist_ok=True)
+        # generate_resume.py writes HTML to profile_dir()/resume-builder/output (its OUTPUT_DIR) — the
+        # WRITABLE per-user dir, NOT this read-only bundle resume_dir. Glob the SAME dir or html_path is
+        # never found and resume gen falsely reports failure on EVERY packaged install. Dev: identical.
+        try:
+            import sys as _s
+            _m = str(_JOB_SEARCH_DIR / "mcp_server")
+            if _m not in _s.path:
+                _s.path.insert(0, _m)
+            from app_paths import profile_dir as _profile_dir
+            output_dir = _profile_dir() / "resume-builder" / "output"
+        except Exception:
+            output_dir = resume_dir / "output"
+        output_dir.mkdir(parents=True, exist_ok=True)
 
         # Resolve persona for the role so we always use the new builder.
         persona_id = _resolve_persona(role)
@@ -254,10 +570,30 @@ def generate_resume_pdf(company: str, role: str = "fullstack", jd_text: Optional
         html_path = None  # discovered after subprocess run
         pdf_path = None
 
-        # Build base command args — use --persona-override for the new builder
-        cmd = [sys.executable, str(resume_dir / "generate_resume.py"),
-               "--persona-override", persona_id, "--company", slug,
-               "--max-pages", "2"]
+        # Build base command args — use --persona-override for the new builder.
+        # Frozen-safe invocation: in the packaged app `sys.executable` is the sidecar binary and
+        # generate_resume.py isn't a runnable file on disk, so re-invoke the binary with its
+        # `resume` subcommand (sidecar_entry runpy's the bundled script). In dev, run it directly.
+        if getattr(sys, "frozen", False):
+            cmd = [sys.executable, "resume"]
+        else:
+            cmd = [sys.executable, str(resume_dir / "generate_resume.py")]
+        cmd += ["--persona-override", persona_id, "--company", slug]
+        # Page budget: explicit max_pages knob wins; else the user's saved config `resume_pages`;
+        # else the historical hardcoded "2" (byte-identical to the pre-change invocation when unset).
+        _pages = max_pages if max_pages > 0 else _config_resume_pages()
+        cmd += ["--max-pages", str(_pages) if _pages > 0 else "2"]
+        # Layout-aware knobs — appended ONLY when non-default so a no-knob call
+        # stays byte-identical to the pre-change invocation. The receiving CLI
+        # flags all already exist in generate_resume.py.
+        if max_bullets > 0:
+            cmd += ["--max-bullets", str(max_bullets)]
+        if max_experience > 0:
+            cmd += ["--max-experience", str(max_experience)]
+        if max_projects > 0:
+            cmd += ["--max-projects", str(max_projects)]
+        if layout != "":
+            cmd += ["--layout", layout]
 
         # If JD text provided, also pass --jd-file (reserved for forward compat)
         _jd_tmp = None
@@ -271,11 +607,25 @@ def generate_resume_pdf(company: str, role: str = "fullstack", jd_text: Optional
             cmd += ["--jd-file", _jd_tmp.name]
 
         # Generate HTML
-        result = subprocess.run(
-            cmd,
-            capture_output=True, text=True,
-            cwd=str(_JOB_SEARCH_DIR),
-        )
+        # FIELD FIX (2026-07-02): harden + bound the frozen self-spawn. Packaged, this re-invokes
+        # the sidecar exe from a frozen process — the exact class that wedged capture-style (180s,
+        # 4/4) and tailor-menu (1500s) on packaged Windows; un-bounded, it hangs FOREVER when hit
+        # via the MCP generate_resume tool. Strip inherited PyInstaller bootloader state (+ fresh-
+        # instance reset), never inherit the caller's stdin (the MCP<->Electron pipe), and cap at
+        # 600s — a timeout surfaces as the existing failed-generation path, never an unbounded hang.
+        _env = {k: v for k, v in os.environ.items()
+                if not (k.startswith("_PYI_") or k.startswith("_MEIPASS"))}
+        _env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+        try:
+            result = subprocess.run(
+                cmd,
+                capture_output=True, text=True,
+                cwd=str(_JOB_SEARCH_DIR),
+                stdin=subprocess.DEVNULL, env=_env, timeout=600,
+            )
+        except subprocess.TimeoutExpired:
+            result = subprocess.CompletedProcess(
+                cmd, 124, stdout="", stderr="resume generation timed out after 600s")
 
         # Clean up temp JD file
         if _jd_tmp:
@@ -322,9 +672,9 @@ def generate_resume_pdf(company: str, role: str = "fullstack", jd_text: Optional
 
             async def _render():
                 async with async_playwright() as p:
-                    browser = await p.chromium.launch(headless=True)
+                    browser = await _launch_render_browser_async(p, headless=True, timeout=10_000)
                     page = await browser.new_page()
-                    await page.goto(f"file://{html_path.resolve()}", wait_until="networkidle", timeout=15_000)
+                    await page.goto(html_path.resolve().as_uri(), wait_until="networkidle", timeout=15_000)
                     # NB: do NOT pass prefer_css_page_size=True or explicit margins.
                     # auto_tighten measures pages at 816x1056 viewport (Chromium default Letter).
                     # Adding @page margins via CSS shrinks content area and produces 2 pages
@@ -377,7 +727,7 @@ async def _convert_html_to_pdf_via_browser(context, html_path: str) -> Optional[
     pdf_path = html_path.replace(".html", ".pdf")
     try:
         pdf_page = await context.new_page()
-        await pdf_page.goto(f"file://{Path(html_path).resolve()}", wait_until="networkidle", timeout=15_000)
+        await pdf_page.goto(Path(html_path).resolve().as_uri(), wait_until="networkidle", timeout=15_000)
         await pdf_page.pdf(path=pdf_path, format="Letter", print_background=True)
         await pdf_page.close()
         if Path(pdf_path).exists():
@@ -486,7 +836,24 @@ async def auto_apply(
     try:
         # 3. Navigate with human-like behavior
         logger.info("Navigating to %s", url)
-        await page.goto(url, wait_until="networkidle", timeout=60_000)
+        # Bounded navigation: 'networkidle' can hang the full 60s ceiling on
+        # ad/tracker-heavy pages that never go quiet. Fail forward instead —
+        # wait for DOM, then briefly for the form to appear (the only thing we
+        # actually need), swallowing the timeout so a slow/flaky link proceeds.
+        await page.goto(url, wait_until="domcontentloaded", timeout=30_000)
+        try:
+            await page.wait_for_selector(
+                "form, input[type=file], button, input, textarea",
+                timeout=8_000,
+            )
+        except _NAV_TIMEOUTS:
+            # Form not detected yet — give late SPA hydration one short, bounded
+            # nudge toward network quiet, but never block on it.
+            logger.debug("Form not visible after DOM ready; bounded networkidle nudge")
+            try:
+                await page.wait_for_load_state("networkidle", timeout=8_000)
+            except _NAV_TIMEOUTS:
+                logger.debug("networkidle did not settle within bound; proceeding")
         await random_delay(2, 4)
 
         # Scroll down to see the form, like a human reading

@@ -11,9 +11,84 @@ the exit node could read form data, passwords, and resume contents.
 
 import logging
 from abc import ABC, abstractmethod
+from pathlib import Path
 from typing import Optional
 
 logger = logging.getLogger(__name__)
+
+
+# Screenshots dir — WRITABLE per-user (screenshots_dir(): repo .session_cache in dev, app-data when
+# packaged). The bundle dir is read-only, so anchoring to Path(__file__) + os.makedirs raised on every
+# packaged install. Repo fallback keeps dev identical. Mirrors learned.py's _form_maps_dir() pattern.
+def _screenshots_dir() -> Path:
+    try:
+        import sys as _s
+        _m = str(Path(__file__).resolve().parent.parent.parent / "mcp_server")
+        if _m not in _s.path:
+            _s.path.insert(0, _m)
+        from app_paths import screenshots_dir
+        return screenshots_dir()
+    except Exception:
+        d = Path(__file__).parent.parent.parent / "screenshots"
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+
+
+# Bounded screenshot retention. Captures accumulate unbounded otherwise (DK-01):
+# one or more ~900KB PNGs per apply written to _screenshots_dir(), nothing ever
+# deletes them. AUGMENT-ONLY: this NEVER touches the capture itself — the new
+# screenshot is always written first; only AFTER a successful write do we prune
+# the OLDEST artifacts beyond a cap, keeping the most-recent N. The default cap is
+# deliberately generous (hundreds of applies) so no in-flight run loses an image
+# it still needs; override via ENTERJOBS_SCREENSHOT_RETENTION (set to 0 / negative
+# to disable pruning entirely and restore the old unbounded behavior).
+_DEFAULT_SCREENSHOT_RETENTION = 200
+
+
+def _screenshot_retention_cap() -> int:
+    import os
+    raw = os.environ.get("ENTERJOBS_SCREENSHOT_RETENTION")
+    if raw is None or raw.strip() == "":
+        return _DEFAULT_SCREENSHOT_RETENTION
+    try:
+        return int(raw.strip())
+    except (TypeError, ValueError):
+        return _DEFAULT_SCREENSHOT_RETENTION
+
+
+def _prune_old_screenshots(keep_path: Optional[str] = None) -> None:
+    """Best-effort: keep only the most-recent N confirmation PNGs in the
+    screenshots dir, deleting older ones. Never raises into the capture path;
+    never deletes the just-written ``keep_path``. A cap <= 0 disables pruning."""
+    cap = _screenshot_retention_cap()
+    if cap <= 0:
+        return
+    try:
+        import os
+        d = _screenshots_dir()
+        # Only manage screenshots this adapter produces — confirmation_*.png —
+        # so unrelated artifacts in the dir are never touched.
+        pngs = [p for p in Path(d).glob("confirmation_*.png") if p.is_file()]
+        if len(pngs) <= cap:
+            return
+        keep_resolved = None
+        if keep_path:
+            try:
+                keep_resolved = Path(keep_path).resolve()
+            except Exception:
+                keep_resolved = None
+        # Newest first by mtime; everything past the cap is a prune candidate.
+        pngs.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+        for old in pngs[cap:]:
+            try:
+                if keep_resolved is not None and old.resolve() == keep_resolved:
+                    continue
+                os.remove(old)
+            except Exception:
+                # Locked/in-use/already-gone — skip, retention is best-effort.
+                continue
+    except Exception as e:  # never let pruning break an apply
+        logger.debug("Screenshot retention prune skipped: %s", e)
 
 
 class SecurityError(Exception):
@@ -274,16 +349,12 @@ class BaseFormAdapter(ABC):
         try:
             import os
             import time
-            screenshots_dir = os.path.join(
-                os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
-                "screenshots",
-            )
-            os.makedirs(screenshots_dir, exist_ok=True)
             path = os.path.join(
-                screenshots_dir,
+                str(_screenshots_dir()),
                 f"confirmation_{self.platform}_{int(time.time())}.png",
             )
             await page.screenshot(path=path, full_page=True)
+            _prune_old_screenshots(keep_path=path)
             return path
         except Exception as e:
             logger.warning("Failed to screenshot confirmation: %s", e)

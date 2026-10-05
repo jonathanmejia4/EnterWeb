@@ -55,7 +55,8 @@ def _config() -> tuple:
 def _outbox_write(kind: str, payload: dict) -> None:
     _OUTBOX.mkdir(parents=True, exist_ok=True)
     (_OUTBOX / f"{int(time.time() * 1000)}_{kind}.json").write_text(
-        json.dumps({"kind": kind, "payload": payload, "queued_at": time.time()})
+        json.dumps({"kind": kind, "payload": payload, "queued_at": time.time()}),
+        encoding="utf-8",
     )
 
 

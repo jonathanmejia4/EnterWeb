@@ -12,8 +12,10 @@ under their REAL names (``config.example.yml`` → ``config.yml`` …) and creat
 Safety:
   • NO-OP in dev/owner runs — when ``profile_dir()`` resolves to the bundle itself (the repo
     job-search/ dir, because ``config.yml`` already lives there), nothing is copied or touched.
-  • NO-OP once seeded — if the profile dir already has a ``config.yml``, it's left alone.
+  • NO-OP once seeded — if the profile dir already has a ``.seed_complete`` sentinel, it's left alone.
   • Per-file ``if not exists`` copy — an existing file is never overwritten (idempotent).
+  • Interrupted runs complete — a partial dir (e.g. only ``config.yml`` written) will have its
+    missing files seeded on the next call, because the sentinel is written LAST.
 
 Pure module — importable + unit-testable without the MCP runtime.
 """
@@ -63,7 +65,7 @@ def seed_profile_if_empty() -> dict:
         same = False
     if same:
         return {"seeded": False, "reason": "profile_dir is the bundle (dev/owner) — nothing to seed"}
-    if (target / "config.yml").exists():
+    if (target / ".seed_complete").exists():
         return {"seeded": False, "reason": "already seeded", "target": str(target)}
 
     target.mkdir(parents=True, exist_ok=True)
@@ -93,6 +95,8 @@ def seed_profile_if_empty() -> dict:
             if not dst.exists():
                 shutil.copy2(src, dst)
                 seeded_memories.append(src.name)
+
+    (target / ".seed_complete").touch()
 
     return {"seeded": True, "target": str(target), "copied": copied,
             "default_memories": seeded_memories}

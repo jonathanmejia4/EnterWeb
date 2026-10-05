@@ -1,0 +1,42 @@
+#!/bin/sh
+# Optional touch "Browser" app: opens the stealth browser's Chromium on the touchscreen, on the SAME
+# profile the MCP server uses, but as a PLAIN browser (no CDP/automation attached) -- the safest way
+# for a human to sign in to sites. Logins persist for the MCP server afterwards.
+# Close it before letting the agent drive: while it is open the server cannot take the profile and
+# falls back to a temporary profile (seeded from the cookie snapshot).
+#
+#   pi-browser [PROJECT_DIR] [chromium args...]    (PROJECT_DIR defaults to $ENTERWEB_PROJECT or $PWD)
+HERE="$(cd "$(dirname "$0")" && pwd)"
+if [ -n "$1" ] && [ -d "$1/web-agent" ]; then PROJECT="$1"; shift; else PROJECT="${ENTERWEB_PROJECT:-$PWD}"; fi
+CACHE="$PROJECT/web-agent/.session_cache"
+PROFILE="$CACHE/chrome_profile"
+export PATH="$HERE:$PATH"
+export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-0}"
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+mkdir -p "$PROFILE"
+
+# On-screen keyboard (squeekboard) for the URL bar / text fields, only for the Browser's lifetime.
+OSK_PID=""
+if command -v squeekboard >/dev/null 2>&1 && ! pgrep -x squeekboard >/dev/null 2>&1; then
+  gsettings set org.gnome.desktop.a11y.applications screen-keyboard-enabled true 2>/dev/null
+  squeekboard >>"$CACHE/squeekboard.log" 2>&1 &
+  OSK_PID=$!
+fi
+
+google-chrome \
+  --user-data-dir="$PROFILE" \
+  --no-first-run --no-default-browser-check \
+  --hide-crash-restore-bubble --disable-session-crashed-bubble \
+  --accept-lang=en-US,en \
+  --start-maximized \
+  --top-chrome-touch-ui=enabled \
+  --touch-events=enabled \
+  --class=pi-browser \
+  "$@" >>"$CACHE/pi-browser.log" 2>&1
+
+if [ -n "$OSK_PID" ]; then
+  # Chromium may hand off to an already-running instance and return at once; keep the keyboard
+  # while any browser on this profile is alive.
+  while pgrep -f -- "chromium.*--user-data-dir=$PROFILE" >/dev/null 2>&1; do sleep 5; done
+  kill "$OSK_PID" 2>/dev/null
+fi

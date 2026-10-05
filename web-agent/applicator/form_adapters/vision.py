@@ -24,6 +24,23 @@ from .base import BaseFormAdapter
 logger = logging.getLogger(__name__)
 
 
+# Screenshots dir — WRITABLE per-user (screenshots_dir(): repo .session_cache in dev, app-data when
+# packaged). The bundle dir is read-only, so anchoring to Path(__file__) + os.makedirs raised on every
+# packaged install. Repo fallback keeps dev identical. Mirrors learned.py's _form_maps_dir() pattern.
+def _screenshots_dir() -> Path:
+    try:
+        import sys as _s
+        _m = str(Path(__file__).resolve().parent.parent.parent / "mcp_server")
+        if _m not in _s.path:
+            _s.path.insert(0, _m)
+        from app_paths import screenshots_dir
+        return screenshots_dir()
+    except Exception:
+        d = Path(__file__).parent.parent.parent / "screenshots"
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+
+
 # Standard profile field names → common form labels (for matching)
 PROFILE_LABEL_MAP = {
     "first_name": [
@@ -49,7 +66,23 @@ PROFILE_LABEL_MAP = {
         "website", "portfolio", "personal website", "github", "url",
     ],
     "location": [
-        "location", "city", "address", "where are you located",
+        "location", "where are you located",
+    ],
+    "street_address": [
+        "street address", "address line 1", "address 1", "mailing address",
+        "home address", "current address",
+    ],
+    "address_line2": [
+        "address line 2", "address 2", "apt", "suite", "unit",
+    ],
+    "city": [
+        "city", "city name",
+    ],
+    "state": [
+        "state", "state/province", "province",
+    ],
+    "zip": [
+        "zip", "zip code", "postal code", "postcode",
     ],
 }
 
@@ -792,13 +825,8 @@ class VisionFormAdapter(BaseFormAdapter):
 
     async def screenshot(self, page) -> str:
         """Screenshot the form."""
-        screenshots_dir = os.path.join(
-            os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
-            "screenshots",
-        )
-        os.makedirs(screenshots_dir, exist_ok=True)
         path = os.path.join(
-            screenshots_dir,
+            str(_screenshots_dir()),
             f"vision_prefill_{int(time.time())}.png",
         )
         await page.screenshot(path=path, full_page=True)
@@ -955,6 +983,11 @@ class VisionFormAdapter(BaseFormAdapter):
             "first name", "last name", "full name", "name", "email", "phone",
             "phone number", "linkedin", "website", "portfolio", "github", "location",
             "resume", "cv", "cover letter", "country code",
+            # address fields
+            "street address", "address line 1", "address line 2", "address 1",
+            "address 2", "mailing address", "home address", "current address",
+            "city", "state", "province", "zip", "zip code", "postal code",
+            "postcode", "apt", "suite", "unit",
         ]
         return any(s in label_lower for s in standard)
 
@@ -1038,12 +1071,13 @@ class VisionFormAdapter(BaseFormAdapter):
                 "confidence": 0.5,
             })
 
-        # 1. Save locally
+        # 1. Save locally — reuse the writable per-user FORM_MAPS_DIR (data_dir()); the old
+        # Path(__file__)-relative dir was the read-only bundle, so the cache never persisted.
         try:
-            form_maps_dir = Path(__file__).parent.parent.parent / "form_maps"
+            from .learned import FORM_MAPS_DIR as form_maps_dir
             form_maps_dir.mkdir(parents=True, exist_ok=True)
             local_path = form_maps_dir / f"{domain}.json"
-            local_path.write_text(json.dumps(map_data, indent=2))
+            local_path.write_text(json.dumps(map_data, indent=2), encoding="utf-8")
             logger.info("Vision: saved learned map for %s (%d fields) to %s",
                         domain, len(map_data["fields"]), local_path)
         except Exception as e:
