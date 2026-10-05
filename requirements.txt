@@ -1,7 +1,8 @@
 # EnterWeb — stealth-browser MCP server. Install into the SAME interpreter that .mcp.json invokes
 # (Python >= 3.11):   python3.11 -m pip install -r requirements.txt
 #                     python3.11 -m patchright install chrome    # Google Chrome stable (BROWSER_CHANNEL=chrome)
-fastmcp>=2.10          # MCP server framework (the server imports `from fastmcp import FastMCP`)
+# Raspberry Pi / arm64 Linux: use requirements-pi.txt (exact pins) via ./install.sh --pi — see docs/RASPBERRY_PI.md
+fastmcp>=2.10,<3       # MCP server framework (`from fastmcp import FastMCP`); 2.14.4 verified — 3.x/4.x break the server
 mcp>=1.10              # MCP protocol types used by the ingress security middleware
 patchright>=1.58       # preferred stealth Chromium driver (default engine)
 playwright>=1.40       # fallback engine + shared types
@@ -10,7 +11,9 @@ psutil>=5.9            # process discovery for attach_pid / orphan reaping / pro
 httpx>=0.25            # HTTP client (captcha, cloudflare fetcher, proxy manager)
 requests>=2.31         # proxy pool / learned form adapters
 pyyaml>=6.0            # config + arsenal ladders
+tzlocal>=5.0           # native-OS IANA timezone for the browser context (else /etc/localtime, else Chrome native)
 # ---- optional (the code degrades gracefully when these are absent) ----
+# pytest>=8             # ./run_tests.sh runs web-agent/tests with it when installed
 # camoufox>=0.4         # BROWSER_ENGINE=camoufox (Firefox-based engine)
 # scrapling>=0.2        # plain-fetch fallback (anti_detection/scrapling_fallback.py)
 # hcaptcha-challenger   # local captcha routing (anti_detection/captcha_router.py)

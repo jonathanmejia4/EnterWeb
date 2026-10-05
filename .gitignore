@@ -17,3 +17,5 @@ __pycache__/
 *.log
 wa_cache*/
 .venv/
+.venv-pi/
+.backups/

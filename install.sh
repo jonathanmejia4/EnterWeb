@@ -8,12 +8,15 @@
 #                                        (one source of truth; `git pull` here updates every linked project)
 #   ./install.sh --force ...             overwrite skill files that already exist in the project
 #   ./install.sh --no-deps ...           skip pip + Chrome install (machine already provisioned)
+#   ./install.sh --pi [/path/to/project] Raspberry Pi 5 / arm64 Linux: pinned deps (requirements-pi.txt) in a
+#                                        venv at ./.venv-pi, the distro Chromium via platform/pi/bin/google-chrome,
+#                                        and .mcp.json pointing at platform/pi/bin/stealth-mcp (docs/RASPBERRY_PI.md)
 #
 # Env: PYTHON=<interpreter> to pick the Python used (default: first of python3.11/3.12/3.13/python3 that is >= 3.11).
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-LINK=0; FORCE=0; NODEPS=0; TARGET=""
-for a in "$@"; do case "$a" in --link) LINK=1;; --force) FORCE=1;; --no-deps) NODEPS=1;; -h|--help) sed -n '2,13p' "$0"; exit 0;; *) TARGET="$a";; esac; done
+LINK=0; FORCE=0; NODEPS=0; PI=0; TARGET=""
+for a in "$@"; do case "$a" in --link) LINK=1;; --force) FORCE=1;; --no-deps) NODEPS=1;; --pi) PI=1;; -h|--help) sed -n '2,16p' "$0"; exit 0;; *) TARGET="$a";; esac; done
 
 # ---- 1. interpreter ---------------------------------------------------------
 PY="${PYTHON:-}"
@@ -23,22 +26,36 @@ if [ -z "$PY" ]; then
   done
 fi
 [ -n "$PY" ] || { echo "ERROR: need Python >= 3.11 on PATH (or set PYTHON=/path/to/python)"; exit 1; }
+if [ "$PI" = 1 ]; then
+  # Pi OS ships an externally-managed system Python: everything goes into a private venv.
+  if [ ! -x "$HERE/.venv-pi/bin/python" ]; then "$PY" -m venv "$HERE/.venv-pi"; fi
+  PY="$HERE/.venv-pi/bin/python"
+fi
 PYNAME="$(basename "$PY")"
 echo "[install] python: $("$PY" -c 'import sys; print(sys.executable, sys.version.split()[0])')"
 
 # ---- 2. python deps ----------------------------------------------------------
 if [ "$NODEPS" = 1 ]; then echo "[install] --no-deps: skipping pip + browser install"; else
-"$PY" -m pip install --upgrade -r "$HERE/requirements.txt"
+if [ "$PI" = 1 ]; then
+  "$PY" -m pip install -r "$HERE/requirements-pi.txt"
+else
+  "$PY" -m pip install --upgrade -r "$HERE/requirements.txt"
+fi
 
 # ---- 3. browser ----------------------------------------------------------------
 # BROWSER_CHANNEL=chrome uses the real Google Chrome (best fingerprint). patchright can install it;
 # on Linux that needs sudo, so fall back to a chromium build and tell the user what to change.
-if "$PY" -m patchright install chrome >/dev/null 2>&1; then
+if [ "$PI" = 1 ]; then
+  # No Linux-arm64 Google Chrome exists; the shim execs the distro Chromium (Wayland, GPU via ANGLE/GLES).
+  if [ -x /usr/lib/chromium/chromium ]; then echo "[install] distro Chromium found (used via platform/pi/bin/google-chrome)"
+  else echo "[install] WARN: /usr/lib/chromium/chromium not found — install it: sudo apt install chromium"; fi
+elif "$PY" -m patchright install chrome >/dev/null 2>&1; then
   echo "[install] Google Chrome present (channel=chrome)"
 else
   echo "[install] WARN: could not install Google Chrome via patchright — installing chromium instead."
   "$PY" -m patchright install chromium
-  echo "[install]       set BROWSER_CHANNEL=chromium in .mcp.json (or install Chrome manually and keep chrome)."
+  echo "[install]       set BROWSER_CHANNEL=chromium + STEALTH_ACCEPT_BUNDLED_CHROMIUM=1 in .mcp.json (the server"
+  echo "[install]       refuses bundled Chromium by default — it is a detection risk), or install Chrome and keep chrome."
 fi
 fi
 
@@ -77,9 +94,10 @@ for f in "$HERE"/skills/*.md; do
   if [ -e "$TARGET/.claude/commands/$b" ] && [ "$FORCE" != 1 ]; then echo "  keep existing skill $b (use --force to overwrite)"; else cp "$f" "$TARGET/.claude/commands/$b"; echo "  skill $b"; fi
 done
 # .mcp.json — merge, never clobber other servers
-"$PY" - "$TARGET/.mcp.json" "$PYNAME" <<'PYEOF'
+PI_CMD=""; [ "$PI" = 1 ] && PI_CMD="$HERE/platform/pi/bin/stealth-mcp"
+"$PY" - "$TARGET/.mcp.json" "$PYNAME" "$PI_CMD" "$TARGET" <<'PYEOF'
 import json, os, sys
-path, py = sys.argv[1], sys.argv[2]
+path, py, pi_cmd, project = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 cfg = {}
 if os.path.exists(path):
     try: cfg = json.load(open(path))
@@ -88,8 +106,12 @@ cfg.setdefault("mcpServers", {})["stealth-browser"] = {
     "type": "stdio", "command": py, "args": ["web-agent/mcp_server/launch.py"],
     "env": {"PYTHONDONTWRITEBYTECODE": "1", "SNAPSHOT_V2": "1", "BROWSER_ENGINE": "patchright",
             "BROWSER_CHANNEL": "chrome", "BROWSER_VISIBLE": "1", "ARSENAL_LOCAL": "1"}}
+if pi_cmd:   # Pi: the wrapper sets PATH (Chromium shim), Wayland env, pool size 1 and the venv python
+    srv = cfg["mcpServers"]["stealth-browser"]; srv["command"] = pi_cmd; srv["args"] = [project]
+    print(f"  .mcp.json: stealth-browser -> {pi_cmd} {project}")
+else:
+    print(f"  .mcp.json: stealth-browser -> {py} web-agent/mcp_server/launch.py")
 json.dump(cfg, open(path, "w"), indent=2); open(path, "a").write("\n")
-print(f"  .mcp.json: stealth-browser -> {py} web-agent/mcp_server/launch.py")
 PYEOF
 # .gitignore hygiene for the project (browser state must never be committed)
 if [ -d "$TARGET/.git" ]; then
