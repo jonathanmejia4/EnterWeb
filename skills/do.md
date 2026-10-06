@@ -108,10 +108,12 @@ survived the solver ladder.
 
 ## Step 0 — Load the methodology + arsenal (MANDATORY, once per task)
 
-1. **Read the local arsenal ladders: `arsenal/CUSTOM_FORM_ARSENAL.md`** (a tool-combination playbook
-   for hostile widgets — custom dropdowns, react-select, shadow DOM, focus-revert fields, file
-   uploads, etc.). This is MANDATORY, every task — you will lean on it whenever a normal action
-   fails.
+1. **Read the local arsenal ladders — the project's `CUSTOM_FORM_ARSENAL.md`** (a tool-combination
+   playbook for hostile widgets — custom dropdowns, react-select, shadow DOM, focus-revert fields,
+   file uploads, etc.). Its path varies by install layout — try, in order: `arsenal/CUSTOM_FORM_ARSENAL.md`
+   (EnterWeb layout, relative to the project root) or `CUSTOM_FORM_ARSENAL.md` directly at the
+   project root (legacy `job-search/` layout, e.g. the Pi install) — whichever exists. This is
+   MANDATORY, every task — you will lean on it whenever a normal action fails.
 2. **Internalize the Relentless Mantra:** *"When something fails, try something else. Explore your
    arsenal for a tool better suited. You can combine different tools."* Tools have **ladders**;
    tools **combine**.

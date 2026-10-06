@@ -46,8 +46,35 @@ MCP config:
 ```
 The browser window appears on the Pi's own screen. A client running on the Pi itself uses
 `"command": "<EnterWeb>/platform/pi/bin/stealth-mcp", "args": ["<project>"]` (what `install.sh --pi`
-writes). Without API keys on the Pi, `fetch_skill` / remote arsenal sync are unavailable
-(`ARSENAL_LOCAL=1`); everything browser-side works.
+writes).
+
+## Fully local: no API calls for skills or the arsenal
+`install.sh --pi` deploys `skills/*.md` into `<project>/skills/` (in addition to the
+`.claude/commands/` copy used for Claude Code's own slash commands) and
+`arsenal/CUSTOM_FORM_ARSENAL.md` into `<project>/arsenal/`. `platform/pi/bin/stealth-mcp` sets:
+- `ENTERJOBS_DEV_LOCAL_SKILLS=1` + `ENTERJOBS_SKILLS_LOCAL_DIR=<project>/skills` — `fetch_skill`
+  reads the `.md` straight off disk (source `"local"`) instead of calling the Skills API.
+- `ARSENAL_LOCAL=1` (already the default) + `ARSENAL_MD=<project>/arsenal/CUSTOM_FORM_ARSENAL.md`
+  — `query_arsenal` / `append_arsenal` / `record_arsenal_attempt` run entirely against an
+  on-device SQLite (`arsenal/arsenal.db`), which `mcp_server/_local_arsenal.py` seeds from that
+  markdown's `##`/`###` sections the first time the DB is empty (idempotent — safe on every
+  startup, never duplicates rows).
+- `ENTERJOBS_API_URL` / `ENTERJOBS_SKILLS_API_URL` / `ENTERJOBS_API_KEY` / `ENTERLEADS_API_KEY`
+  explicitly `unset`, so no stray env var gets picked up by habit.
+
+That env unset is belt-and-suspenders, not the actual guard: `skills_client.fetch_skill_cached`
+checks `ENTERJOBS_DEV_LOCAL_SKILLS=1` FIRST and, when set, always tries the on-disk skill before
+any cache and NEVER falls through to the network branch — even if a key is configured via
+`config.yml` (`enterleads.api_key`) or a leftover `ENTERLEADS_API_KEY`. A cache entry (fresh,
+stale, or foreign-owned from a prior run under a different user) can never shadow a live edit to
+the on-disk `.md` either, since local is tried before the cache, not after it.
+
+No API key, no `ENTERJOBS_API_URL`, and no outbound network call happen for either tool — the Pi
+never needs connectivity to use skills or the arsenal. **To add a skill:** drop a `<name>.md`
+file into `<project>/skills/` (same format as the shipped ones); `fetch_skill("<name>")` picks it
+up on the next call, no restart needed. **To add arsenal entries by hand:** edit
+`arsenal/CUSTOM_FORM_ARSENAL.md` and delete `arsenal/arsenal.db` to force a reseed (or just keep
+using `append_arsenal` from a live run, which writes straight to the DB).
 
 ## Optional: touch "Browser" app for signing in
 `platform/pi/bin/pi-browser [<project>]` opens the same Chromium, maximised with touch UI, on the
