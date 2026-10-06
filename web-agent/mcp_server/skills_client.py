@@ -31,11 +31,22 @@ Pure module — importable + unit-testable without the MCP runtime.
 import atexit
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
 import time
 from pathlib import Path
+
+# A skill `name` becomes a filesystem path component in _md_path/_meta_path (and, via
+# ENTERJOBS_SKILLS_LOCAL_DIR, in _try_local's open()). Without a whitelist, a name like
+# "../../../../tmp/x" escapes the skills/cache directories entirely — verified on the Pi
+# serving/writing arbitrary paths outside skills_cache/. Anchored, bounded, no path separators.
+_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+
+
+def _valid_skill_name(name) -> bool:
+    return isinstance(name, str) and bool(_NAME_RE.fullmatch(name))
 
 _ROOT = Path(__file__).resolve().parents[1]  # job-search/
 if str(_ROOT) not in sys.path:
@@ -97,6 +108,8 @@ def wipe_ephemeral(name: str) -> None:
     skill into the system prompt; the MCP fetch_skill tool relies on the atexit sweep instead
     (the agent Read()s the returned path asynchronously, so it can't be wiped synchronously)."""
     if not _ephemeral_on():
+        return
+    if not _valid_skill_name(name):
         return
     p = _md_path(name)
     try:
@@ -177,10 +190,17 @@ def _write_cache(name: str, content_md: str, version: str) -> None:
     _meta_path(name).write_text(json.dumps({"version": version, "fetched_at": time.time()}), encoding="utf-8")
 
 
-def _result(name: str, version: str, source: str, **extra) -> dict:
-    """Small dict (no body) pointing at the cached .md the caller should Read()."""
+def _result(name: str, version: str, source: str, text_override: "str | None" = None, **extra) -> dict:
+    """Small dict (no body) pointing at the cached .md the caller should Read().
+
+    `text_override`: pass already-in-memory content (used by `_try_local`) so the
+    returned length/preview reflect the real source even when the on-disk cache copy
+    couldn't be (re)written — e.g. a stale skills_cache/<name>.md left over from a
+    run under a different user (root), which is read-only to this process. Caching is
+    a nice-to-have, not a precondition for serving the local file.
+    """
     p = _md_path(name)
-    text = p.read_text(encoding="utf-8") if p.exists() else ""
+    text = text_override if text_override is not None else (p.read_text(encoding="utf-8") if p.exists() else "")
     out = {
         "name": name,
         "version": version,
@@ -223,14 +243,48 @@ def _try_local(name: str) -> "dict | None":
         return None
     import hashlib
     version = "local-" + hashlib.sha256(content.encode("utf-8")).hexdigest()[:12]
-    _write_cache(name, content, version)
-    return _result(name, version, "local",
-                   warning="served from repo .claude/commands (skills API unavailable)")
+    try:
+        _write_cache(name, content, version)
+    except Exception:
+        pass  # caching is a nice-to-have; a permission error on a foreign-owned cache
+              # file must never block serving the real on-disk skill (see text_override)
+    return _result(name, version, "local", text_override=content,
+                   warning="served from the local skills directory")
+
+
+def _local_mode() -> bool:
+    return os.getenv("ENTERJOBS_DEV_LOCAL_SKILLS") in ("1", "true", "True")
 
 
 def fetch_skill_cached(name: str, force: bool = False) -> dict:
     """Fetch a skill (cache to disk, return a small pointer dict). source is
     'network' | 'cache' | 'cache_stale' | 'local'; or {name, error} on total failure."""
+    # SECURITY: `name` is used verbatim to build on-disk paths below (cache, local-skills
+    # dir, ephemeral dir). Reject anything that isn't a bare, bounded identifier BEFORE any
+    # cache/local/network path touches the filesystem — no traversal, no absolute paths,
+    # no path separators at all.
+    if not _valid_skill_name(name):
+        return {"name": name, "error": "invalid skill name"}
+    if _local_mode():
+        # Local-only mode (ENTERJOBS_DEV_LOCAL_SKILLS=1 — the fully-offline Pi install):
+        # the on-disk skill file is the sole source of truth and is tried FIRST, ahead
+        # of any cache. A cache entry — fresh, stale, or stuck with foreign-owned
+        # permissions from a prior run — must never shadow a live edit to the on-disk
+        # .md. This branch also NEVER falls through to the network code below, even if
+        # a key happens to be configured (ENTERJOBS_API_KEY, or ENTERLEADS_API_KEY /
+        # config.yml via the auth fallback in `_config`) — that would silently defeat
+        # the entire point of "fully local, zero outbound calls."
+        local_result = _try_local(name)
+        if local_result is not None:
+            return local_result
+        meta = _read_meta(name)
+        if meta is not None and _md_path(name).exists():
+            return _result(name, meta.get("version", "?"), "cache_stale",
+                           warning="local-only mode; no on-disk skill for this name, served stale cache")
+        return {"name": name,
+                "error": f"local-only mode (ENTERJOBS_DEV_LOCAL_SKILLS=1): no skill file "
+                         f"named '{name}.md' in {_local_skills_dir()}"}
+
     base, key, ttl = _config()
     meta = _read_meta(name)
     have_cache = meta is not None and _md_path(name).exists()
