@@ -32,6 +32,14 @@ _JOB_SEARCH_DIR = _MCP_DIR.parent
 if str(_JOB_SEARCH_DIR) not in sys.path:
     sys.path.insert(0, str(_JOB_SEARCH_DIR))
 
+# The host layer (web-agent/hosts) owns every OS difference this server used to
+# branch on: the cross-process lock, the clipboard, the memory/CPU pressure
+# probes, the Chrome process-name test, the parent-liveness test, process kill,
+# and the OS file-open dialog. Resolved ONCE here.
+from hosts import resolve as _resolve_host
+
+_host = _resolve_host()
+
 # Prompt-injection detector source (SSOT, dual-mode: injected into the page here,
 # unit-tested directly under Node by tests/test_injection_scan_behavior.py).
 # Loaded once at import; tolerate absence so the server still boots if it's missing.
@@ -72,6 +80,7 @@ logger = logging.getLogger("stealth-browser")
 
 from fastmcp import FastMCP
 from fastmcp.server.middleware import Middleware, MiddlewareContext
+from mcp_server import preflight as _preflight
 from mcp_server._measurement import measure_tool
 from mcp_server._security_middleware import BrowserIngressSecurityMiddleware
 
@@ -724,34 +733,27 @@ _NAMEMAP_PATH = STEALTH_INTERIM_DIR / ".namemap.json"
 
 def _namemap_update(guid_path: str, real_name) -> None:
     """Record (real_name set) or drop (real_name None) a GUID-interim -> real-name entry.
-    Best-effort, cross-process safe via flock (pooled instances share the interim dir)."""
+    Best-effort, cross-process safe via host.flock (pooled instances share the interim dir).
+
+    WINDOWS FIX (2026-09-08): this used to `import fcntl` inline under the blanket
+    `except Exception: pass` below, so on Windows the ImportError was swallowed
+    and the ENTIRE write was skipped — downloads silently lost their real names.
+    The lock now comes from the host (fcntl on POSIX, msvcrt.locking on Windows),
+    so the map is actually written on every OS."""
     try:
         STEALTH_INTERIM_DIR.mkdir(parents=True, exist_ok=True)
-        # fcntl is POSIX-only; on Windows it's unavailable. Fall back to an
-        # unlocked read-modify-write so the namemap still records on Windows
-        # instead of being skipped entirely (cross-process locking is lost).
-        try:
-            import fcntl
-        except ImportError:
-            fcntl = None
-        with open(STEALTH_INTERIM_DIR / ".namemap.lock", "w", encoding="utf-8") as lockf:
-            if fcntl is not None:
-                fcntl.flock(lockf, fcntl.LOCK_EX)
-            try:
-                data = {}
-                if _NAMEMAP_PATH.exists():
-                    try:
-                        data = json.loads(_NAMEMAP_PATH.read_text(encoding="utf-8") or "{}")
-                    except Exception:
-                        data = {}
-                if real_name is None:
-                    data.pop(guid_path, None)
-                else:
-                    data[guid_path] = real_name
-                _NAMEMAP_PATH.write_text(json.dumps(data), encoding="utf-8")
-            finally:
-                if fcntl is not None:
-                    fcntl.flock(lockf, fcntl.LOCK_UN)
+        with _host.flock(STEALTH_INTERIM_DIR / ".namemap.lock"):
+            data = {}
+            if _NAMEMAP_PATH.exists():
+                try:
+                    data = json.loads(_NAMEMAP_PATH.read_text(encoding="utf-8") or "{}")
+                except Exception:
+                    data = {}
+            if real_name is None:
+                data.pop(guid_path, None)
+            else:
+                data[guid_path] = real_name
+            _NAMEMAP_PATH.write_text(json.dumps(data), encoding="utf-8")
     except Exception:
         pass
 
@@ -844,17 +846,10 @@ def _sweep_orphaned_downloads(min_age_s: int = 30) -> int:
 
 
 async def _copy_to_clipboard(text: str) -> None:
-    """Copy `text` to the macOS clipboard via pbcopy (best-effort, non-blocking).
-    Used to drop a completed download's filename on the clipboard for easy pasting."""
-    if sys.platform != "darwin" or not text:
-        return
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            "pbcopy", stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
-        await proc.communicate(text.encode("utf-8"))
-    except Exception as e:
-        logger.warning("clipboard copy failed: %s", e)
+    """Copy `text` to the system clipboard (best-effort, non-blocking). Used to
+    drop a completed download's filename on the clipboard for easy pasting.
+    (host: pbcopy on macOS, an explicit no-op elsewhere.)"""
+    await _host.copy_to_clipboard(text)
 
 
 async def _enable_native_downloads(page) -> None:
@@ -1558,225 +1553,53 @@ except ImportError as _ps_err:
     )
 
 
-def _run_probe(cmd: list) -> str:
-    """Helper: run a shell probe, return stdout (or empty string on failure).
-
-    Used only by macOS fast-paths (memory_pressure, sysctl, vm_stat). Every
-    caller has a psutil fallback so Windows / Linux never hit this.
-    """
-    try:
-        import subprocess
-        return subprocess.run(
-            cmd, capture_output=True, text=True, timeout=2,
-        ).stdout
-    except Exception:
-        return ""
-
-
-def _get_macos_pressure() -> "str | None":
-    """Return 'normal' | 'warn' | 'critical' from /usr/bin/memory_pressure.
-
-    macOS-only fast-path. Returns None on any failure (command missing, timeout,
-    parse fail, non-Darwin platform) so callers fall back to psutil.
-    """
-    if sys.platform != "darwin":
-        return None
-    import subprocess
-    import re as _re
-    try:
-        r = subprocess.run(
-            ["/usr/bin/memory_pressure"],
-            capture_output=True, text=True, timeout=2,
-        )
-        if r.returncode != 0:
-            return None
-        out = r.stdout.lower()
-        # Honour explicit level keywords first (future-proof if Apple adds them)
-        if "critical" in out:
-            return "critical"
-        if "warn" in out:
-            return "warn"
-        # Parse "system-wide memory free percentage: N%"
-        m = _re.search(r"memory free percentage:\s*(\d+)%", out)
-        if m:
-            free_pct = int(m.group(1))
-            if free_pct >= 20:
-                return "normal"
-            if free_pct >= 10:
-                return "warn"
-            return "critical"
-        # If any percentage line exists, treat as normal (tool ran successfully)
-        if "%" in out:
-            return "normal"
-        return None
-    except (FileNotFoundError, subprocess.TimeoutExpired, Exception):
-        return None
-
-
 def _check_memory_pressure() -> dict:
-    """Return memory pressure level + metrics.
-
-    Cross-platform: psutil drives every metric. On macOS we additionally
-    consult /usr/bin/memory_pressure for the authoritative kernel-level
-    pressure reading (matches Activity Monitor's pressure graph) since
-    psutil's swap+free heuristic underestimates pressure on aggressive-
-    compression macOS.
+    """Memory pressure level + metrics.
 
     Return shape (unchanged):
       level      "none" | "warn" | "critical"
       swap_pct   int
       free_mb    int
-      detail     str  (source=macos_pressure | psutil)
-    """
-    swap_pct = 0
-    free_mb = 0
-    compressed_mb = 0  # only available on macOS via vm_stat
+      detail     str  (source=macos_pressure | source=psutil | source=none)
 
-    # --- Always gather metrics via psutil first (works on every OS) ---
-    if _PSUTIL_AVAILABLE:
-        try:
-            vm = psutil.virtual_memory()
-            sm = psutil.swap_memory()
-            free_mb = int(vm.available / (1024 * 1024))
-            if sm.total > 0:
-                swap_pct = int((sm.used / sm.total) * 100)
-        except Exception:
-            pass
-
-    # --- macOS: also probe vm_stat for compressor pages (heuristic input) ---
-    if sys.platform == "darwin":
-        import re
-        try:
-            vm_out = _run_probe(["vm_stat"])
-            if vm_out:
-                page_size_m = re.search(r"page size of (\d+) bytes", vm_out)
-                page_size = int(page_size_m.group(1)) if page_size_m else 16384
-                comp_m = re.search(r"Pages used by compressor:\s+(\d+)", vm_out)
-                comp_pages = int(comp_m.group(1)) if comp_m else 0
-                compressed_mb = (comp_pages * page_size) // (1024 * 1024)
-        except Exception:
-            pass
-
-    # --- Primary path: macOS authoritative pressure signal ---
-    mac_pressure = _get_macos_pressure()
-    if mac_pressure is not None:
-        level_map = {"normal": "none", "warn": "warn", "critical": "critical"}
-        level = level_map.get(mac_pressure, "none")
-        detail = (
-            f"source=macos_pressure pressure={mac_pressure} "
-            f"swap {swap_pct}% used, {free_mb} MB free"
-        )
-        return {"level": level, "swap_pct": swap_pct, "free_mb": free_mb, "detail": detail}
-
-    # --- Fallback path: psutil-driven thresholds (Linux + Windows + macOS w/o memory_pressure) ---
-    if not _PSUTIL_AVAILABLE:
-        return {"level": "none", "swap_pct": 0, "free_mb": 0,
-                "detail": "source=none psutil unavailable"}
-
-    # Use percent (cross-platform) thresholds calibrated for general workstations.
-    try:
-        mem_pct = float(psutil.virtual_memory().percent)
-    except Exception:
-        mem_pct = 0.0
-
-    if mem_pct >= 90:
-        level = "critical"
-    elif mem_pct >= 80:
-        level = "warn"
-    elif (swap_pct > 95 and free_mb < 30 and compressed_mb > 4096):
-        level = "critical"
-    elif (swap_pct > 85 and free_mb < 60) or compressed_mb > 5120:
-        level = "warn"
-    else:
-        level = "none"
-
-    detail = (
-        f"source=psutil mem_pct={mem_pct:.0f}% swap {swap_pct}% used, "
-        f"{free_mb} MB free"
-        + (f", {compressed_mb} MB compressed" if compressed_mb else "")
-    )
-    return {"level": level, "swap_pct": swap_pct, "free_mb": free_mb, "detail": detail}
+    (host: macOS consults /usr/bin/memory_pressure + vm_stat first — psutil's
+    swap+free heuristic underestimates pressure on aggressive-compression macOS
+    — and every OS shares the psutil thresholds underneath.)"""
+    return _host.memory_pressure()
 
 
 def _check_cpu_pressure() -> dict:
-    """Cross-platform CPU pressure check via psutil.
+    """CPU pressure level + metrics.
 
-    On Linux + macOS uses psutil.getloadavg() (1-min load ÷ ncpu).
-    On Windows getloadavg returns (0,0,0) — fall back to psutil.cpu_percent(1.0)
-    and treat 90/70/40 as critical/high/moderate.
+    Return shape (unchanged):
+      level      "none" | "moderate" | "high" | "critical"   <- NOTE: a DIFFERENT
+                 vocabulary from _check_memory_pressure's; _system_health's
+                 severity map is the bridge between them.
+      load_1m    float
+      ncpu       int
+      ratio      float
+      detail     str  (source=getloadavg | source=cpu_percent)
 
-    Thresholds (1-min load ÷ ncpu, where applicable):
-      critical: ratio > 1.2
-      high:     ratio > 0.9
-      moderate: ratio > 0.6
-      none:     otherwise
-    """
-    load_1m = 0.0
-    ncpu = 1
-    detail = "unknown"
-
-    if not _PSUTIL_AVAILABLE:
-        return {"level": "none", "load_1m": 0.0, "ncpu": 1, "ratio": 0.0,
-                "detail": "psutil unavailable"}
-
-    try:
-        ncpu = max(1, psutil.cpu_count(logical=True) or 1)
-    except Exception:
-        ncpu = 1
-
-    if sys.platform == "win32":
-        # getloadavg is unreliable on Windows — use cpu_percent over 1s window.
-        try:
-            cpu_pct = float(psutil.cpu_percent(interval=1.0))
-        except Exception as e:
-            return {"level": "none", "load_1m": 0.0, "ncpu": ncpu, "ratio": 0.0,
-                    "detail": f"cpu_percent failed: {e}"}
-        if cpu_pct >= 90:
-            level = "critical"
-        elif cpu_pct >= 70:
-            level = "high"
-        elif cpu_pct >= 40:
-            level = "moderate"
-        else:
-            level = "none"
-        # Translate cpu_pct back into a synthetic "load" so the return shape stays stable.
-        synth_load = round((cpu_pct / 100.0) * ncpu, 2)
-        detail = f"source=cpu_percent cpu_pct={cpu_pct:.0f}% ncpu={ncpu}"
-        return {"level": level, "load_1m": synth_load, "ncpu": ncpu,
-                "ratio": round(cpu_pct / 100.0, 2), "detail": detail}
-
-    # Linux + macOS path
-    try:
-        load_avg = psutil.getloadavg()
-        load_1m = float(load_avg[0])
-        detail = f"source=getloadavg load_1m={load_1m:.2f} ncpu={ncpu} ratio={load_1m/ncpu:.2f}"
-    except Exception as e:
-        detail = f"probe failed: {e}"
-
-    ratio = load_1m / ncpu if ncpu > 0 else 0.0
-    if ratio > 1.2:
-        level = "critical"
-    elif ratio > 0.9:
-        level = "high"
-    elif ratio > 0.6:
-        level = "moderate"
-    else:
-        level = "none"
-
-    return {"level": level, "load_1m": load_1m, "ncpu": ncpu,
-            "ratio": round(ratio, 2), "detail": detail}
+    (host: POSIX uses getloadavg()/ncpu; Windows uses cpu_percent(1.0), because
+    getloadavg returns (0,0,0) there — measured 2026-09-08.)"""
+    return _host.cpu_pressure()
 
 
 def _server_owns_browser(proc) -> bool:
     """True if this stealth_browser.py server owns a live browser — i.e. has a
-    Google Chrome (non-Helper) descendant process. Uncertain → True (never reap)."""
+    Chrome (non-Helper) descendant process. Uncertain → True (never reap).
+
+    (host: owns the process-name test. WINDOWS FIX 2026-09-08 — the name here is
+    `chrome.exe`, which the old case-sensitive `"Chrome" in nm` never matched, so
+    this protection never fired on Windows and the reaper could take a browser
+    away from a live server.)"""
     try:
         for ch in proc.children(recursive=True):
             try:
                 nm = ch.name() or ""
             except psutil.Error:
                 continue
-            if "Chrome" in nm and "Helper" not in nm:
+            if _host.is_chrome_process(nm):
                 return True
         return False
     except psutil.Error:
@@ -1786,7 +1609,8 @@ def _server_owns_browser(proc) -> bool:
 def _check_orphan_mcps() -> dict:
     """Find TRUE-ORPHAN stealth_browser.py servers to reap. Two conditions BOTH required:
       1. browserless — no Chrome child (an in-use browser is never yanked away), AND
-      2. parent dead — its Claude Code instance is gone (ppid<=1, reparented to init).
+      2. parent dead — its Claude Code instance is gone (POSIX: ppid<=1, reparented
+         to init; Windows: no reparenting, so the parent's create_time decides).
     A browserless server with a LIVE parent is just an active instance that hasn't
     opened a browser (e.g. one that closed it) — reaping it is pointless (the harness
     respawns it) and disruptive, so it is KEPT. Excludes the current process.
@@ -1803,7 +1627,6 @@ def _check_orphan_mcps() -> dict:
             try:
                 cmdline = proc.info.get("cmdline") or []
                 pid = proc.info.get("pid")
-                ppid = proc.info.get("ppid")
             except (psutil.NoSuchProcess, psutil.AccessDenied, KeyError):
                 continue
             if not cmdline or pid is None or pid == my_pid:
@@ -1821,11 +1644,10 @@ def _check_orphan_mcps() -> dict:
                 continue
             # (2) Keep browserless servers whose parent is still alive — that's a live
             #     idle instance; reaping just makes the harness respawn it (whack-a-mole).
-            try:
-                parent_alive = bool(ppid) and ppid > 1 and psutil.pid_exists(ppid)
-            except Exception:
-                parent_alive = True  # uncertain → keep
-            if parent_alive:
+            #     (host: POSIX reads the reparent-to-init convention (ppid<=1);
+            #     Windows does not reparent and recycles pids, so it compares the
+            #     parent's create_time against the child's instead.)
+            if _host.parent_alive(proc):
                 continue
             # browserless AND parent-dead = genuine abandoned zombie → reap.
             pids.append(pid)
@@ -1844,15 +1666,18 @@ def _system_health() -> dict:
     cpu = _check_cpu_pressure()
     orph = _check_orphan_mcps()
 
-    # PL-6-fix: _check_memory_pressure may return level='warn' (macOS pressure
-    # signal + psutil moderate path). Normalize raw probe levels to the severity
-    # vocabulary before lookup so severity[level] never raises KeyError.
-    _LEVEL_NORM: "dict[str, str]" = {"warn": "moderate"}
+    # The memory probe speaks 'none' | 'warn' | 'critical' (both the macOS pressure path and
+    # the psutil fallback); the cpu probe speaks 'none' | 'moderate' | 'high' | 'critical'.
+    # 'warn' had no row here and raised KeyError inside restart_browser the first time a box
+    # ran at 80-90% RAM (measured on Windows 2026-09-08). PL-6-fix: normalize raw probe levels
+    # to the severity vocabulary before lookup so severity[level] never raises KeyError; an
+    # unrecognized level counts as 'moderate' (uncertain -> cautious, still auto-safe).
+    _LEVEL_NORM: "dict[str, str]" = {"warn": "moderate", "warning": "moderate"}
     _VALID = {"none", "moderate", "high", "critical"}
 
     def _norm(level: str) -> str:
         level = _LEVEL_NORM.get(level, level)
-        return level if level in _VALID else "none"
+        return level if level in _VALID else "moderate"
 
     mem_level = _norm(mem.get("level", "none"))
     cpu_level = _norm(cpu.get("level", "none"))
@@ -1983,6 +1808,20 @@ async def _require_alive_browser() -> "dict | None":
     """Call at top of every MCP tool. Returns rich error payload if dead,
     None if alive. Centralizes all guard logic.
 
+    A STANDING PREFLIGHT REFUSAL COMES FIRST. When _do_init_session() has already
+    refused (fastmcp on the wrong line, no viable engine, an unpinned state dir),
+    the browser was never launched and never will be until the operator acts, so
+    every tool that guards with this helper answers with the refusal envelope —
+    `{refused: True, instrument, reason, observed, remedy}` — instead of
+    _dead_browser_error()'s "the browser died, call restart_browser" payload,
+    which would send the client into a restart loop against a box that cannot
+    start a browser at all. `refused` is the discriminator between the two
+    shapes; see mcp_server/preflight.py and docs/STEALTH_BROWSER_REFERENCE.md.
+    For the same reason the self-heal below never runs under a standing refusal.
+
+    Costs nothing on the healthy path: standing_refusal() reads a cached
+    envelope and senses only while a refusal is already standing.
+
     Self-heal: if the browser is dead AND system health is auto_safe
     (level 'none' or 'moderate'), attempts ONE in-process restart_browser()
     recovery before returning the dead-browser error. This allows the agent
@@ -1990,6 +1829,9 @@ async def _require_alive_browser() -> "dict | None":
     _dead_browser_error, restart_browser, get_system_health, and
     wait_for_stability are all preserved untouched.
     """
+    refusal = _preflight.standing_refusal()
+    if refusal is not None:
+        return refusal
     if _is_browser_alive():
         return None
     # Browser is dead — check if a silent auto-recovery is safe.
@@ -2212,8 +2054,20 @@ def _resolve_timezone_id() -> "str | None":
 
 
 async def _do_init_session():
-    """Initialize browser session globals. Must hold _ensure_session_lock."""
+    """Initialize browser session globals. Must hold _ensure_session_lock.
+
+    THE PREFLIGHT GATE IS THE FIRST STATEMENT, before the pool is touched: a red
+    REFUSAL instrument raises PreflightRefusal, whose envelope every
+    _ensure_session call site returns to the client (four catch it directly; the
+    handoff relaunch and switch_session run their lease/pin cleanup first). Sensing is cached for 30s,
+    so a warm server pays nothing per call, and the refusal is remembered as the
+    STANDING one so every tool that guards with _require_alive_browser() (count the
+    guard sites, not this sentence, with: grep -c '^    err = await _require_alive_browser()'
+    mcp_server/stealth_browser.py) answers with the same envelope rather than "the
+    browser died".
+    """
     global _page, _context, _pool, _pa, _adapter
+    _preflight.raise_if_refused()
     os.environ.setdefault("BROWSER_VISIBLE", "1")
 
     from anti_detection.browser_pool import (
@@ -2924,6 +2778,8 @@ async def _save_captcha_cookies():
 async def stealth_navigate(url: str) -> dict:
     """Navigate to URL using anti-detection browser (Patchright + stealth).
     Returns: {url, title, page_type, input_count, button_count, chrome_dialogs?}
+    Refuses with {refused: True, instrument, reason, observed, remedy} when the
+    preflight gate says this box cannot launch a browser (see `doctor`).
 
     P3c — organic default routing:
     When STEALTH_ORGANIC_NAV=1 (the default), NEW cross-site destinations are
@@ -2978,7 +2834,10 @@ async def stealth_navigate(url: str) -> dict:
             # Fall through to the direct path below.
 
     # Direct path (pre-P3c behaviour, always preserved as fallback).
-    await _ensure_session(url)
+    try:
+        await _ensure_session(url)
+    except _preflight.PreflightRefusal as refusal:
+        return refusal.envelope
     snap = await _pa.snapshot()
     out = {
         "url": snap.url,
@@ -3902,6 +3761,99 @@ def _is_double_typed(final: str, value: str) -> bool:
     )
 
 
+def _norm_ws(s: str) -> str:
+    """Collapse whitespace runs so contenteditable innerText (which renders paragraph
+    breaks as blank lines) compares equal to the '\\n'-separated value we wrote."""
+    import re as _re
+    return _re.sub(r"\s+", " ", (s or "").replace("\r\n", "\n")).strip()
+
+
+async def _is_contenteditable(selector: str) -> bool:
+    """True when the first match is a contenteditable host (Teams/CKEditor/ProseMirror/
+    Quill), i.e. NOT an <input>/<textarea>/<select>. Those editors have no .value —
+    every tier's `input_value()` read throws on them, which is the bug behind the
+    Teams double-type (fix-24): a tier WROTE successfully, the read threw, the cascade
+    called it a failure and the next tier typed the whole text again."""
+    try:
+        return bool(await _page.evaluate(
+            """(sel) => { const el = document.querySelector(sel); if (!el) return false;
+                 const t = el.tagName; if (t === 'INPUT' || t === 'TEXTAREA' || t === 'SELECT') return false;
+                 return !!el.isContentEditable; }""",
+            selector,
+        ))
+    except Exception:
+        return False
+
+
+async def _read_field_value(selector: str) -> str:
+    """Element-agnostic read of a field's current text. `.value` for input/textarea/
+    select; `innerText` for contenteditable hosts; `textContent` otherwise. Never
+    throws — returns '' when the element is missing. Replaces bare `input_value()`
+    reads in the fill cascade so a contenteditable write is verified, not mis-scored."""
+    try:
+        v = await _page.evaluate(
+            """(sel) => { const el = document.querySelector(sel); if (!el) return '';
+                 const t = el.tagName;
+                 if (t === 'INPUT' || t === 'TEXTAREA' || t === 'SELECT') return el.value == null ? '' : String(el.value);
+                 if (el.isContentEditable) return String(el.innerText == null ? (el.textContent || '') : el.innerText);
+                 return String(el.textContent || ''); }""",
+            selector,
+        )
+        return (v or "").replace("\r\n", "\n")
+    except Exception:
+        return ""
+
+
+def _field_matches(final: str, value: str, contenteditable: bool) -> bool:
+    """Exact-or-prefix match used by the tiers; whitespace-normalized for contenteditable."""
+    if contenteditable:
+        f, v = _norm_ws(final), _norm_ws(value)
+    else:
+        f, v = final, value
+    if v == "":
+        return f == ""
+    return f == v or (len(v) >= 5 and f.startswith(v[:5]) and len(f) <= len(v) + 2)
+
+
+async def _already_holds(selector: str, value: str, contenteditable: bool) -> str | None:
+    """Idempotence guard for the cascade (fix-24). Before a tier writes, look at what
+    the field ALREADY holds:
+      - exactly the intended value  -> 'present'  (do not write again)
+      - the value twice             -> 'doubled'  (a prior tier double-typed; repair)
+      - anything else               -> None       (proceed to write)
+    Escalating tiers used to retype blindly; on editors whose reads threw, that is
+    exactly how one fill produced two copies of the text."""
+    cur = await _read_field_value(selector)
+    if contenteditable:
+        cur_n, val_n = _norm_ws(cur), _norm_ws(value)
+    else:
+        cur_n, val_n = cur, value
+    if val_n and cur_n == val_n:
+        return "present"
+    if val_n and _is_double_typed(cur_n, val_n):
+        return "doubled"
+    return None
+
+
+async def _clear_and_type_once(selector: str, value: str) -> None:
+    """Repair path for a doubled contenteditable: trusted select-all + delete on the
+    focused host, then ONE human-cadence typing pass (fill() for long text)."""
+    from applicator.human_behavior import human_keyboard_type
+    el = await _page.query_selector(selector)
+    if el:
+        try:
+            await el.focus()
+        except Exception:
+            pass
+    await _page.keyboard.press("Control+A")
+    await _page.keyboard.press("Delete")
+    await asyncio.sleep(0.2)
+    if len(value) <= 150:
+        await human_keyboard_type(_page, value)
+    else:
+        await _page.locator(selector).first.fill(value, timeout=5000)
+
+
 async def _commit_and_verify(selector: str, value: str, do_commit: bool = True) -> dict:
     """Commit a freshly-written field value the way a real user would, then verify
     it actually persisted — the missing step behind Arsenal Ladders A/D/F.
@@ -3964,11 +3916,27 @@ async def _commit_and_verify(selector: str, value: str, do_commit: bool = True) 
                     selector,
                 )
         await asyncio.sleep(0.45)  # settle for framework re-render after blur/commit
-        el = await _page.query_selector(selector)
-        final = await el.input_value() if el else ""
+        # fix-24: element-agnostic read. `input_value()` throws on contenteditable
+        # editors (Teams/CKEditor), which used to turn a successful write into a
+        # "failed" tier and make the next tier type the text a second time.
+        ce = await _is_contenteditable(selector)
+        final = await _read_field_value(selector)
+        if ce:
+            final_cmp, value_cmp = _norm_ws(final), _norm_ws(value)
+        else:
+            final_cmp, value_cmp = final, value
 
         # Ladder F — double-type correction (Patchright keyboard fires twice on some widgets)
-        if _is_double_typed(final, value):
+        if ce and _is_double_typed(final_cmp, value_cmp):
+            try:
+                await _clear_and_type_once(selector, value)
+                await asyncio.sleep(0.3)
+                final = await _read_field_value(selector)
+                final_cmp = _norm_ws(final)
+                corrected = "double_type"
+            except Exception:
+                pass
+        elif _is_double_typed(final, value):
             try:
                 await _page.evaluate(
                     """([sel, val]) => {
@@ -3988,14 +3956,14 @@ async def _commit_and_verify(selector: str, value: str, do_commit: bool = True) 
                     [selector, value],
                 )
                 await asyncio.sleep(0.3)
-                el = await _page.query_selector(selector)
-                final = await el.input_value() if el else ""
+                final = await _read_field_value(selector)
+                final_cmp = final
                 corrected = "double_type"
             except Exception:
                 pass  # keep the doubled final; persisted check below will report False
 
         return {
-            "persisted": _value_persisted(final, value),
+            "persisted": _value_persisted(final_cmp, value_cmp),
             "final_value": final,
             "corrected": corrected,
         }
@@ -4084,6 +4052,12 @@ async def fill_field(selector: str, value: str, use_autocomplete: bool = False, 
     # char-by-char would itself look robotic AND take minutes. The threshold
     # keeps human typing where it's scrutinized and paste where it's natural.
     HUMAN_TYPE_MAX_CHARS = 150
+    # fix-24: know the element kind up front. contenteditable hosts (Teams, CKEditor,
+    # ProseMirror, Quill) have no .value: every `input_value()` read below used to
+    # throw, the tier was scored "failed" even though its WRITE landed, and the next
+    # tier typed the text again → two copies. Now every read is element-agnostic and
+    # every tier checks what the field already holds before writing.
+    contenteditable = await _is_contenteditable(selector)
     tier1_err = "not_attempted"
     try:
         locator = _page.locator(selector).first
@@ -4095,12 +4069,14 @@ async def fill_field(selector: str, value: str, use_autocomplete: bool = False, 
             # empty value (a deliberate clear) or long-form text (human paste)
             await locator.fill(value, timeout=5000)
             via = "tier1_locator_fill"
-        final = await locator.input_value(timeout=2000)
+        final = await _read_field_value(selector)
         # Verify value actually landed (focus traps can silently clear it)
-        if value == "" or final == value or (len(value) >= 5 and final.startswith(value[:5])):
+        if _field_matches(final, value, contenteditable):
             if not commit:
                 _field_registry.register(selector, final)  # W3P2: track
-                return {"filled": True, "final_value": final, "via": via, "persisted": _value_persisted(final, value)}
+                return {"filled": True, "final_value": final, "via": via,
+                        "persisted": _value_persisted(_norm_ws(final) if contenteditable else final,
+                                                      _norm_ws(value) if contenteditable else value)}
             cv = await _commit_and_verify(selector, value)
             if cv["persisted"]:
                 _field_registry.register(selector, cv["final_value"])  # W3P2: track persisted write
@@ -4113,9 +4089,25 @@ async def fill_field(selector: str, value: str, use_autocomplete: bool = False, 
     except Exception as e1:
         tier1_err = str(e1)[:200]
 
+    # fix-24 idempotence guard: never let a later tier retype text that is already there.
+    held = await _already_holds(selector, value, contenteditable)
+    if held == "present":
+        cur = await _read_field_value(selector)
+        return {"filled": True, "final_value": cur, "via": "tier1_already_present",
+                "persisted": True, "corrected": None, "note": f"tier1 reported: {tier1_err}"}
+    if held == "doubled":
+        cv = await _commit_and_verify(selector, value)
+        if cv["persisted"]:
+            return {"filled": True, "final_value": cv["final_value"], "via": "tier1_doubled_repaired",
+                    "persisted": True, "corrected": cv["corrected"] or "double_type"}
+
     # ---- Tier 2: JS-eval native-setter (React-aware) ----
     tier2_err = "not_attempted"
+    if contenteditable:
+        tier2_err = "not_applicable_contenteditable"
     try:
+        if contenteditable:
+            raise RuntimeError("skip")  # no native value setter on a contenteditable host
         await _page.evaluate(
             """([sel, val]) => {
                 const el = document.querySelector(sel);
@@ -4134,7 +4126,7 @@ async def fill_field(selector: str, value: str, use_autocomplete: bool = False, 
             }""",
             [selector, value],
         )
-        final = await _page.locator(selector).first.input_value(timeout=2000)
+        final = await _read_field_value(selector)
         # Short values (<5 chars): require exact match to avoid false positives
         if len(value) < 5:
             match = final == value
@@ -4154,7 +4146,21 @@ async def fill_field(selector: str, value: str, use_autocomplete: bool = False, 
         else:
             tier2_err = f"value_mismatch: expected '{value[:40]}' got '{final[:40]}'"
     except Exception as e2:
-        tier2_err = str(e2)[:200]
+        if not contenteditable:
+            tier2_err = str(e2)[:200]
+
+    # fix-24 idempotence guard again before the keyboard tier (the one that re-types).
+    held = await _already_holds(selector, value, contenteditable)
+    if held == "present":
+        cur = await _read_field_value(selector)
+        return {"filled": True, "final_value": cur, "via": "tier2_already_present",
+                "persisted": True, "corrected": None,
+                "note": f"tier1: {tier1_err} | tier2: {tier2_err}"}
+    if held == "doubled":
+        cv = await _commit_and_verify(selector, value)
+        if cv["persisted"]:
+            return {"filled": True, "final_value": cv["final_value"], "via": "tier2_doubled_repaired",
+                    "persisted": True, "corrected": cv["corrected"] or "double_type"}
 
     # ---- Tier 3: click-via-JS + keyboard.type with Shift+Enter for newlines ----
     tier3_err = "not_attempted"
@@ -4164,14 +4170,21 @@ async def fill_field(selector: str, value: str, use_autocomplete: bool = False, 
             selector,
         )
         await asyncio.sleep(0.3)
+        if contenteditable:
+            # A contenteditable may still hold a partial/failed earlier write; start clean
+            # so this tier can never append a second copy.
+            await _page.keyboard.press("Control+A")
+            await _page.keyboard.press("Delete")
+            await asyncio.sleep(0.2)
         # Human cadence (Gaussian per-key + thinking pauses + Shift+Enter for
         # newlines) into the JS-focused field — replaces the old uniform delay=10.
         await human_keyboard_type(_page, value)
-        final = await _page.locator(selector).first.input_value(timeout=2000)
+        final = await _read_field_value(selector)
         if not commit:
             _field_registry.register(selector, final)  # W3P2: track
             return {"filled": True, "final_value": final, "via": "tier3_keyboard_type",
-                    "persisted": _value_persisted(final, value)}
+                    "persisted": _value_persisted(_norm_ws(final) if contenteditable else final,
+                                                  _norm_ws(value) if contenteditable else value)}
         # Last tier — commit + verify, but return whatever we got with an honest
         # persisted flag (caller climbs the Arsenal ladder only if persisted:false).
         cv = await _commit_and_verify(selector, value)
@@ -6613,13 +6626,53 @@ async def get_system_health() -> dict:
     Returns: {level: 'none'|'moderate'|'high'|'critical',
               memory: {level, swap_pct, free_mb, detail},
               cpu:    {level, load_1m, ncpu, ratio, detail},
-              orphans:{count, pids, warning}}
+              orphans:{count, pids, warning},
+              preflight: {counts:{green,yellow,red}, refusing, reason, attention[]}}
 
     No browser session required. Use proactively before starting a heavy
     flow (e.g. /go) to confirm the system can handle it, or after an
     ambiguous error to diagnose whether pressure is to blame.
+
+    'preflight' answers the OTHER question — not "is this box busy" but "can it
+    launch a browser at all". `refusing` names the instrument that would refuse
+    the next launch (None when nothing would); `attention` lists every non-green
+    instrument with its remedy. Call `doctor` for the full table.
     """
-    return _system_health()
+    health = _system_health()
+    health["preflight"] = _preflight.health_summary()
+    return health
+
+
+@mcp.tool()
+@measure_tool
+async def doctor() -> dict:
+    """Preflight this box: what will launch here, and what will refuse.
+
+    Same instruments as the `python web-agent/mcp_server/doctor.py` CLI, so the
+    server and the shell never disagree. No browser session required, nothing is
+    launched, and nothing on disk is created or modified.
+
+    Returns: {ok, summary, refusing, preflight[{instrument, state, reason,
+              observed, remedy, evaluated_at}], matrix[{engine, channel, viable,
+              reason, executable, needs, install_hint, ...}], host{...},
+              counts{green,yellow,red}}
+
+    ok is False when any instrument is red. `refusing` is the envelope a browser
+    tool would return instead of working — {refused: True, instrument, reason,
+    observed, remedy} — or None. Read `remedy`: every red and yellow carries the
+    exact command that clears it.
+    """
+    import engines as _engines_mod
+    results = _preflight.run_all(fresh=True)
+    return {
+        "ok": not any(r["state"] == "red" for r in results),
+        "summary": _preflight.summary(results),
+        "refusing": _preflight.refusal_for(results),
+        "counts": _preflight.counts(results),
+        "preflight": results,
+        "matrix": _engines_mod.matrix(_host),
+        "host": _host.describe(),
+    }
 
 
 @mcp.tool()
@@ -6807,6 +6860,8 @@ async def restart_browser() -> dict:
        in-memory only, so without this every restart forces re-login)
     3. Reap orphan stealth_browser.py processes (zombies from prior crashes)
     4. Tear down the dead context via _cleanup()
+    4b. Drop the cached preflight answers + any standing refusal, so a box the
+       operator has just fixed is re-sensed here instead of re-refused
     5. Spawn fresh browser via _ensure_session(_last_url)
     6. Restore cookies from the snapshot
     7. Re-open every tab in _tab_state; switch to the one marked is_current
@@ -6871,10 +6926,17 @@ async def restart_browser() -> dict:
     await _cleanup()
     notes.append("Cleaned up dead session state")
 
+    # 4b. Re-sense the preflight. This tool IS the operator's "I applied the
+    # remedy, try again" gesture, so it must not answer from a cached red: without
+    # this, a refusal stands for up to preflight.TTL_SECONDS after the box is fixed.
+    _preflight.clear_cache()
+
     # 5. Respawn — _ensure_session with last URL
     target_url = _last_url
     try:
         await _ensure_session(target_url)
+    except _preflight.PreflightRefusal as refusal:
+        return refusal.envelope
     except Exception as e:
         return {
             "restarted": False,
@@ -7503,6 +7565,8 @@ async def resolve_security_wall_login() -> dict:
         if _pool is not None:
             _pool._handoff_pinned_profile_dir = None
         logger.error("U3c: _ensure_session failed after handoff: %s", _exc)
+        if isinstance(_exc, _preflight.PreflightRefusal):
+            return _exc.envelope  # the box cannot launch a browser — the refusal shape
         return {
             "ok": False,
             "stage": "relaunch",
@@ -7858,6 +7922,8 @@ async def switch_session(target: str) -> dict:
             _bp_release(resolved_dir)
         except Exception:
             pass
+        if isinstance(_es_exc, _preflight.PreflightRefusal):
+            return _es_exc.envelope  # the box cannot launch a browser — the refusal shape
         return {
             "switched": False,
             "reason": "respawn_failed",
@@ -8513,17 +8579,17 @@ async def _shutdown_attached_browser(timeout: float = 6.0) -> bool:
         pass
     pool._attached_browser = None
     if pid:
-        import signal as _signal
+        # (host: pid_alive is psutil-backed on Windows, where os.kill(pid, 0) does
+        # not raise for an exited process; and host.kill is a graceful SIGTERM on
+        # POSIX but necessarily TerminateProcess on Windows, which has no
+        # graceful form.)
         for _ in range(15):
             if not bp._pid_alive(pid):
                 break
             await asyncio.sleep(0.2)
         else:
-            try:
-                os.kill(pid, _signal.SIGTERM)
-                logger.info("attached Chrome pid %s did not exit on Browser.close; sent SIGTERM", pid)
-            except Exception:
-                pass
+            if _host.kill(pid):
+                logger.info("attached Chrome pid %s did not exit on Browser.close; asked the OS to end it", pid)
     return True
 
 
@@ -8751,6 +8817,9 @@ async def attach_profile(name: str, set_default: bool = False) -> dict:
     pool._requested_profile_name = name
     try:
         await _ensure_session()
+    except _preflight.PreflightRefusal as refusal:
+        pool._requested_profile_dir = pool._requested_profile_name = None
+        return refusal.envelope
     except Exception as e:
         pool._requested_profile_dir = pool._requested_profile_name = None
         return {"attached": False, "error": f"launch on {target} failed: {e}", "notes": notes}
@@ -8841,6 +8910,8 @@ async def attach_pid(pid: int, set_default: bool = False) -> dict:
             pool._playwright = None
             await asyncio.wait_for(pool.attach_over_cdp(int(port), udd, name), timeout=20)
         await _ensure_session()
+    except _preflight.PreflightRefusal as refusal:
+        return refusal.envelope
     except Exception as e:
         msg = str(e)
         hint = ""
@@ -9177,45 +9248,11 @@ async def upload_file_os_dialog(file_path: str, wait_for_dialog_ms: int = 1500) 
     Returns: {success: bool, platform: str, error: str | null}
 
     Linux/Windows automation deferred (would need xdotool / pyautogui).
+
+    (host: MacHost drives System Events via osascript; every other host returns
+    this same shape with success=False and the "not yet implemented" error.)
     """
-    import platform as _platform
-    plat = _platform.system()
-    if plat != "Darwin":
-        return {
-            "success": False,
-            "platform": plat,
-            "error": f"OS dialog automation not yet implemented for {plat} (macOS only initial scope)"
-        }
-    if not os.path.exists(file_path):
-        return {"success": False, "platform": plat, "error": f"file not found: {file_path}"}
-
-    import subprocess
-
-    await asyncio.sleep(wait_for_dialog_ms / 1000.0)
-
-    apple_script = f'''
-    tell application "System Events"
-        keystroke "g" using {{command down, shift down}}
-        delay 0.4
-        keystroke "{file_path}"
-        delay 0.4
-        keystroke return
-        delay 0.5
-        keystroke return
-    end tell
-    '''
-    try:
-        result = subprocess.run(
-            ["osascript", "-e", apple_script],
-            capture_output=True, text=True, timeout=12
-        )
-        if result.returncode != 0:
-            return {"success": False, "platform": plat, "error": f"osascript: {result.stderr[:300]}"}
-        return {"success": True, "platform": plat, "error": None}
-    except subprocess.TimeoutExpired:
-        return {"success": False, "platform": plat, "error": "osascript timed out (12s)"}
-    except Exception as e:
-        return {"success": False, "platform": plat, "error": str(e)[:500]}
+    return await _host.drive_file_open_dialog(file_path, wait_for_dialog_ms)
 
 
 @mcp.tool()

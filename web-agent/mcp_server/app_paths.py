@@ -13,7 +13,7 @@ Resolution order (first match wins):
      using it (dev backward-compat: your cookies/login are not disturbed).
   3. Per-OS app-data dir (packaged install with no repo cache):
        macOS   ~/Library/Application Support/EnterJobs
-       Windows %APPDATA%\EnterJobs   (fallback ~/AppData/Roaming/EnterJobs)
+       Windows %APPDATA%/EnterJobs   (fallback ~/AppData/Roaming/EnterJobs)
        Linux   $XDG_CONFIG_HOME/EnterJobs  (fallback ~/.config/EnterJobs)
 """
 import os
@@ -27,15 +27,21 @@ _REPO_JOB_SEARCH = Path(__file__).resolve().parents[1]  # job-search/
 _REPO_SESSION_CACHE = _REPO_JOB_SEARCH / ".session_cache"
 _REPO_DB = _REPO_JOB_SEARCH / "jobsearch.db"
 
+# The per-OS app-data rule lives in the host layer (web-agent/hosts), which is
+# the only place in web-agent/ allowed to name an OS. This module is imported
+# both as `app_paths` and as `mcp_server.app_paths`, so put web-agent on the
+# path before importing it.
+if str(_REPO_JOB_SEARCH) not in sys.path:
+    sys.path.insert(0, str(_REPO_JOB_SEARCH))
+from hosts import resolve as _resolve_host
+
+_host = _resolve_host()
+
 
 def _platform_data_dir() -> Path:
-    if sys.platform == "darwin":
-        return Path.home() / "Library" / "Application Support" / _APP_NAME
-    if os.name == "nt":
-        base = os.environ.get("APPDATA") or str(Path.home() / "AppData" / "Roaming")
-        return Path(base) / _APP_NAME
-    base = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
-    return Path(base) / _APP_NAME
+    """Per-OS app-data dir. (host: ~/Library/Application Support on macOS,
+    %APPDATA% on Windows, $XDG_CONFIG_HOME on Linux.)"""
+    return _host.platform_data_dir(_APP_NAME)
 
 
 def data_dir() -> Path:

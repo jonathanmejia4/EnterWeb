@@ -2,8 +2,9 @@
 # (Python >= 3.11):   python3.11 -m pip install -r requirements.txt
 #                     python3.11 -m patchright install chrome    # Google Chrome stable (BROWSER_CHANNEL=chrome)
 # Raspberry Pi / arm64 Linux: use requirements-pi.txt (exact pins) via ./install.sh --pi — see docs/RASPBERRY_PI.md
-fastmcp>=2.10,<3       # MCP server framework (`from fastmcp import FastMCP`); 2.14.4 verified — 3.x/4.x break the server
-mcp>=1.10              # MCP protocol types used by the ingress security middleware
+fastmcp>=2.10,<3       # MCP server framework (the server imports `from fastmcp import FastMCP`); 2.14.4 verified —
+                       # fastmcp 3/4 moved fastmcp.tools.tool + the middleware API (measured 2026-09-08)
+mcp>=1.10,<2           # MCP protocol types used by the ingress security middleware (fastmcp 2.x pins mcp<2)
 patchright>=1.58       # preferred stealth Chromium driver (default engine)
 playwright>=1.40       # fallback engine + shared types
 browserforge>=1.0      # fingerprint generation

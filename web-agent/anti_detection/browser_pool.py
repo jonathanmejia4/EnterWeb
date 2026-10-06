@@ -26,13 +26,30 @@ import json
 import logging
 import os
 import random
-import sqlite3
 import sys
 import time
 from contextlib import asynccontextmanager
 from typing import Optional
 
 logger = logging.getLogger(__name__)
+
+# ── the host layer: every OS difference this module used to branch on ─────────
+# `hosts` lives at web-agent/hosts. This file is imported as
+# anti_detection.browser_pool with web-agent on sys.path, but also from a temp
+# test copy, so put web-agent on the path defensively before importing it.
+import sys as _sys
+_WEB_AGENT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _WEB_AGENT_DIR not in _sys.path:
+    _sys.path.insert(0, _WEB_AGENT_DIR)
+from hosts import resolve as _resolve_host
+
+_host = _resolve_host()   # resolved ONCE per process; see web-agent/hosts/__init__.py
+
+# ── the engine layer: the engine x channel matrix this module used to inline ──
+# `engines` lives at web-agent/engines (same defensive sys.path insert as above).
+# Every "which package launches which binary, and what do we fall back to"
+# question is answered by engines.resolve(need=...) — see web-agent/engines/.
+import engines as _engines
 
 # BrowserForge: realistic browser fingerprint generation.
 # Graceful fallback — all existing behaviour is preserved if the package is absent.
@@ -155,14 +172,9 @@ def _resolve_profile_dir() -> str:
 
 
 def _pid_alive(pid: int) -> bool:
-    """True if a process with this pid is currently alive."""
-    try:
-        os.kill(pid, 0)
-        return True
-    except (OSError, ProcessLookupError):
-        return False
-    except PermissionError:
-        return True  # exists, owned by someone else
+    """True if a process with this pid is currently alive. (host: Windows needs
+    psutil — os.kill(exited_pid, 0) does not raise there.)"""
+    return _host.pid_alive(pid)
 
 
 def _cmdline_holds_profile(cmdline: list, profile_dir: str) -> bool:
@@ -239,12 +251,21 @@ def _profile_lock_state(profile_dir: str) -> str:
 
     POSIX behaviour is byte-identical to the previous implementation.
 
+    **Host lock (merge 2026-10-06):** when there is NO SingletonLock at all, the
+    host layer is asked (``hosts.Host.lock_state``).  On POSIX that is the same
+    SingletonLock check, so the answer stays ``'free'``.  On Windows Chrome holds
+    ``<profile>/lockfile`` instead of a symlink, and WindowsHost reads the process
+    table: a live Chrome on this dir is ``'live'``; a leftover lockfile with no
+    such process is the host's ``'stale'``, reported here as ``'dead'``.
+
     Compat note: the old provably-dead ``'stale'`` return was renamed ``'dead'``.
     The unparseable-symlink-target case still returns ``'unknown'`` (fail closed).
     """
     lock = os.path.join(profile_dir, "SingletonLock")
     if not os.path.islink(lock) and not os.path.exists(lock):
-        return "free"
+        # No SingletonLock symlink: ask the host (Windows keeps a lockfile instead).
+        _st = _host.lock_state(profile_dir)
+        return "dead" if _st == "stale" else _st
     try:
         target = os.readlink(lock)  # e.g. 'MacBookAir-12345'
         pid = int(target.rsplit("-", 1)[-1])
@@ -261,15 +282,9 @@ def _profile_lock_state(profile_dir: str) -> str:
 
 def _clear_stale_profile_lock(profile_dir: str) -> None:
     """Remove Chrome's Singleton* lock files left by a hard crash so the next
-    launch_persistent_context() doesn't fail with 'profile in use'."""
-    for name in ("SingletonLock", "SingletonCookie", "SingletonSocket"):
-        p = os.path.join(profile_dir, name)
-        try:
-            if os.path.islink(p) or os.path.exists(p):
-                os.unlink(p)
-                logger.info("BrowserPool: cleared stale %s in %s", name, profile_dir)
-        except OSError as e:
-            logger.warning("BrowserPool: could not clear %s: %s", name, e)
+    launch_persistent_context() doesn't fail with 'profile in use'. (host: owns
+    the name list, which includes Windows' `lockfile`.)"""
+    _host.clear_stale_lock(profile_dir)
 
 
 # ── U1a: Session quality scorer ───────────────────────────────────────────────
@@ -902,7 +917,9 @@ def _wipe_stale_fallback_profiles() -> None:
 # wedged driver can be recovered by re-attaching over CDP (attach_pid). Everything here is
 # additive: STEALTH_DEBUG_PORT=0 and STEALTH_BLOCK_CHROME_SIGNIN=0 restore the old launch
 # byte-for-byte, and with no profiles/default.json the old profile resolution runs unchanged.
-_PROFILE_COPY_EXCLUDES = ("SingletonLock", "SingletonSocket", "SingletonCookie", "DevToolsActivePort",
+# lock/handshake names come from the host (they include Windows' `lockfile`);
+# the cache dirs are the same on every OS.
+_PROFILE_COPY_EXCLUDES = _host.copy_lock_names() + (
                           "Cache", "Code Cache", "GPUCache", "ShaderCache", "GrShaderCache",
                           "GraphiteDawnCache", "component_crx_cache", "extensions_crx_cache")
 
@@ -1014,13 +1031,9 @@ def write_named_cookie_json(name: str, cookies: list) -> Optional[str]:
                                path, len(old), len(cookies))
                 return None
             shutil.copy2(path, path + ".bak")
-        tmp = path + ".tmp"
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(cookies, fh)
-        os.replace(tmp, path)
-        os.chmod(path, 0o600)
-        return path
+        # (host: owns the atomic owner-only write — the 0o600 mode bits are real
+        # on POSIX and cosmetic on NTFS, which has none.)
+        return _host.secure_write_json(path, cookies)
     except Exception as e:
         logger.debug("BrowserPool: write_named_cookie_json skipped (%s)", e)
         return None
@@ -1213,17 +1226,10 @@ def profile_cookie_count(profile_dir: str) -> int:
     """Rows in <sub-profile>/Cookies (Default, or the managed sub-profile Chrome moved the account to).
     Read-only (immutable URI) so a live Chrome is never disturbed. 0 = none/absent, -1 = unreadable."""
     sub = detect_profile_directory(profile_dir) or "Default"
-    db = os.path.join(profile_dir, sub, "Cookies")
-    if not os.path.exists(db):
-        return 0
-    try:
-        con = sqlite3.connect(f"file:{db}?immutable=1", uri=True)
-        try:
-            return int(con.execute("select count(*) from cookies").fetchone()[0])
-        finally:
-            con.close()
-    except Exception:
-        return -1
+    # (host: owns the jar candidates — modern Chrome writes <sub>/Network/Cookies
+    # and the legacy <sub>/Cookies is absent on Windows — and the temp-copy read
+    # a live Chrome's exclusive share mode forces there.)
+    return _host.cookie_count(profile_dir, sub)
 
 
 def list_named_profiles() -> list:
@@ -1276,44 +1282,17 @@ def set_default_profile_name(name: Optional[str]) -> None:
 
 
 def copy_profile_dir(src: str, dst: str) -> None:
-    """Copy a Chrome profile dir without locks/caches. dst is replaced if it exists."""
-    import shutil as _shutil
-    src, dst = os.path.realpath(src), os.path.abspath(dst)
-    if src == dst:
-        return
-    if os.path.exists(dst):
-        _shutil.rmtree(dst, ignore_errors=True)
-    _shutil.copytree(src, dst, ignore=_shutil.ignore_patterns(*_PROFILE_COPY_EXCLUDES), symlinks=True)
+    """Copy a Chrome profile dir without locks/caches. dst is replaced if it exists.
+    (host: owns the copy, including the tolerance for files a live Chrome holds
+    open with an exclusive share mode — [WinError 32] on Windows.)"""
+    _host.copy_profile_dir(src, dst, _PROFILE_COPY_EXCLUDES)
 
 
 def _iter_chrome_processes():
-    """Yield (pid, argv list) for Chrome/Chromium MAIN processes (no --type= renderer/helper)."""
-    try:
-        import psutil  # type: ignore
-        for proc in psutil.process_iter(["pid", "cmdline"]):
-            try:
-                argv = proc.info.get("cmdline") or []
-            except Exception:
-                continue
-            if argv and "--user-data-dir=" in " ".join(argv) and not any(a.startswith("--type=") for a in argv):
-                yield proc.info["pid"], argv
-        return
-    except ImportError:
-        pass
-    import subprocess as _sp
-    try:
-        out = _sp.run(["ps", "-ax", "-o", "pid=,command="], capture_output=True, text=True, timeout=10).stdout
-    except Exception:
-        return
-    for line in out.splitlines():
-        line = line.strip()
-        if "--user-data-dir=" not in line or "--type=" in line:
-            continue
-        pid_s, _, cmd = line.partition(" ")
-        try:
-            yield int(pid_s), cmd.split(" ")
-        except ValueError:
-            continue
+    """Yield (pid, argv list) for Chrome/Chromium MAIN processes (no --type= renderer/helper).
+    (host: owns the process table and the no-psutil fallback, which is POSIX-only
+    — `ps -ax` does not exist on Windows.)"""
+    yield from _host.iter_chrome_processes()
 
 
 def chrome_argv_for_pid(pid: int) -> list:
@@ -1324,12 +1303,8 @@ def chrome_argv_for_pid(pid: int) -> list:
 
 
 def find_chrome_pid_for_profile(profile_dir: str) -> Optional[int]:
-    want = os.path.realpath(profile_dir)
-    for pid, argv in _iter_chrome_processes():
-        for a in argv:
-            if a.startswith("--user-data-dir=") and os.path.realpath(a.split("=", 1)[1]) == want:
-                return pid
-    return None
+    """pid of the Chrome main process launched on this user-data-dir, or None."""
+    return _host.chrome_pid_for_profile(profile_dir)
 
 
 def _argv_value(argv: list, flag: str) -> Optional[str]:
@@ -2525,37 +2500,103 @@ def _random_viewport() -> dict:
 
 def _device_scale_factor() -> float:
     """Return device pixel ratio (DPR) appropriate for the current OS + display.
-
-    macOS Retina (logical width >=1440): DPR=2.0 — Retina laptops report logical
-        pixels (e.g. 1512x982 on M-series) but render at 2x. Setting DPR=2 on
-        the context matches what a real Mac user sees and avoids the 'DPR=1 on
-        macOS UA' fingerprint flag.
-
-    Windows: read GetDpiForSystem() — 96 = 100%, 120 = 125%, 144 = 150%,
-        192 = 200%. ~30% of Windows users run scaled displays; defaulting to
-        DPR=1 on a 150% scaled box is a strong bot signal. Falls back to 1.0
-        on Windows < 10 1607 (when the API is missing) or any ctypes failure.
-
-    Linux / other: 1.0 (let the browser auto-detect).
-    """
-    if sys.platform == "darwin":
-        return 2.0 if _SCREEN_W >= 1440 else 1.0
-    if sys.platform == "win32":
-        try:
-            import ctypes
-            # GetDpiForSystem is Windows 10 1607+. Falls back via except on older boxes.
-            dpi = ctypes.windll.user32.GetDpiForSystem()
-            return round(float(dpi) / 96.0, 2)
-        except Exception as exc:
-            logger.debug("BrowserPool: GetDpiForSystem failed (%s) — using DPR=1.0", exc)
-            return 1.0
-    return 1.0
+    (host: macOS Retina = 2.0 above 1440 logical px, Windows = GetDpiForSystem()/96,
+    Linux/other = 1.0. A DPR that contradicts the OS in the UA is a bot signal.)"""
+    return _host.device_scale_factor(_SCREEN_W)
 
 
 # Compute the launch-time viewport ONCE so the OS Chromium window size
 # (--window-size launch arg) matches the per-context viewport. The chrome
 # margin (+20w, +80h) reserves space for titlebar/tabs/address-bar.
 _LAUNCH_VP = _random_viewport()
+
+
+def _engine_provenance_label(engine) -> str:
+    """RC-3 provenance METHOD/label for a launch on a non-Chromium engine:
+    '<browser_family>_<engine name>' (the Firefox engine's label). Derived from the
+    engine table so the pool names no engine itself (engines/ owns that)."""
+    return f"{engine.capabilities()['browser_family']}_{engine.name}"
+
+
+#: every provenance label a non-Chromium engine can produce (see _record_launch_provenance).
+_FOREIGN_ENGINE_PROVENANCE = frozenset(
+    _engine_provenance_label(_e) for _e in _engines.all_engines()
+    if _e.capabilities()["browser_family"] != "chromium")
+
+
+def _persistent_attempts(plan_channels) -> list:
+    """The channels the persistent launch actually TRIES, in order.
+
+    Normally this is the resolved plan itself (['chrome', 'bundled'] by default:
+    the real binary, then the bundled one).  The one place it is not is a plan of
+    exactly ['bundled'], and that is an augment-only restoration: ee5f068 ran
+
+        try:    context = await _do_launch(_channel)
+        except: context = await _do_launch(None)
+
+    so when the preferred channel was ALREADY the bundled browser (the env var
+    set to the empty string, which normalizes to 'bundled'), a transient failure
+    — a profile lock held for a moment, a slow first unpack of the bundled
+    binary — still got a SECOND attempt.  Collapsing the plan to one entry would
+    silently drop that retry, so the single-entry plan is doubled.  A two-entry
+    plan already carries two attempts and is left alone.
+    """
+    plan = list(plan_channels)
+    return plan * 2 if len(plan) == 1 else plan
+
+
+async def _launch_persistent_over_plan(engine, playwright, profile_dir, plan_channels, merged,
+                                       executable_path=None, on_bundled=None, outcome=None):
+    """Walk the persistent-launch ladder, returning the first context that comes up.
+
+    Rungs, in order:
+      1. executable_path-only (RC-3 / COMBO-FIX: the real Chrome binary, passed
+         WITHOUT channel= so Patchright's channel resolver cannot reject the pair)
+         — only when `executable_path` is given;
+      2. _persistent_attempts(plan_channels): the real channel, then bundled
+         (a one-entry ['bundled'] plan is retried once — ruling R-B).
+
+    `merged` must NOT carry executable_path (rung 1 adds it on its own).
+    `on_bundled(last_exc)` is called once, just before the first bundled attempt
+    (the RC-3 "never silently bundled" warning). `outcome`, when a dict, receives
+    {"rung": "executable_path" | "channel" | "bundled", "channel": <name>} for the
+    rung that succeeded (the B1 provenance discriminator reads it).
+
+    Every failure but the last is logged and retried; the LAST one propagates,
+    exactly as the old two-step try/except let its second failure propagate.
+    """
+    _bundled = _engines.channels.BUNDLED
+    rungs = []
+    if executable_path:
+        rungs.append(("executable_path", _bundled, {"executable_path": executable_path}))
+    rungs += [("bundled" if _ch == _bundled else "channel", _ch, {})
+              for _ch in _persistent_attempts(plan_channels)]
+    _last_exc = None
+    _warned_bundled = False
+    for _i, (_rung, _ch, _extra) in enumerate(rungs):
+        if _rung == "bundled" and on_bundled is not None and not _warned_bundled:
+            _warned_bundled = True
+            on_bundled(_last_exc)
+        try:
+            context = await engine.launch_persistent(playwright, profile_dir, _ch, **{**merged, **_extra})
+            if _rung == "executable_path":
+                logger.info("BrowserPool: launched PERSISTENT Chrome via executable_path=%s "
+                            "profile=%s", executable_path, profile_dir)
+            else:
+                logger.info("BrowserPool: launched PERSISTENT Chrome profile at %s (channel=%s)",
+                            profile_dir, _ch)
+            if outcome is not None:
+                outcome["rung"] = _rung
+                outcome["channel"] = _ch
+            return context
+        except Exception as e:
+            _last_exc = e
+            if _i + 1 >= len(rungs):
+                raise
+            _nxt = rungs[_i + 1]
+            logger.warning("BrowserPool: persistent launch (%s, channel=%s) failed (%s); "
+                           "retrying %s", _rung, _ch, e,
+                           _nxt[0] if _nxt[0] == "executable_path" else _nxt[1])
 
 
 # Stealth init script (Playwright add_init_script). IMPORTANT: empirically this DOES reach
@@ -2695,7 +2736,15 @@ class BrowserPool:
         self._semaphore: asyncio.Semaphore = asyncio.Semaphore(MAX_CONCURRENT)
         self._persistent_context_count: int = 0  # tracks live persistent contexts
         self._playwright = None
-        self._camoufox_ctx = None
+        # The resolved Engine, plus — for a NON-Playwright engine (Camoufox) —
+        # an (engine, driver) pair for its context-manager driver. A
+        # Playwright-shaped driver stays in self._playwright: stealth_browser
+        # and the patch tooling null THAT attribute directly to force a fresh
+        # driver on the next attach, and that must keep working. The two slots
+        # are independent because a process can hold a Camoufox ephemeral
+        # browser and a chromium-only persistent context at the same time.
+        self._engine = None
+        self._driver = None
         self._browser = None
         self._started: bool = False
         self._start_lock: asyncio.Lock = asyncio.Lock()
@@ -2913,9 +2962,11 @@ class BrowserPool:
         method:      'executable_path' — launched via explicit binary path (real Chrome)
                      'channel'         — launched via Patchright channel resolver (real Chrome)
                      'bundled'         — Patchright's bundled Chromium (detection risk)
-                     'firefox_camoufox' — Camoufox Firefox (separate engine)
+                     <family>_<engine> — a non-Chromium (Firefox) engine; the label is
+                                         _engine_provenance_label(engine), one of
+                                         _FOREIGN_ENGINE_PROVENANCE
         binary_path: resolved filesystem path (None when launched via channel or bundled)
-        channel:     the BROWSER_CHANNEL value in effect (may be None)
+        channel:     the Playwright channel value in effect (None = bundled / unset)
         guard_unset_only: when True, skip the write if _launch_provenance is already set
             (last-writer-wins guard for the three-path instrumentation — caller uses True
             when the pool may have been initialised by the ephemeral start() path before
@@ -2924,7 +2975,7 @@ class BrowserPool:
         B1 (v0.1.61 WALLS): METHOD-FIRST discriminator (plan B1 v3 / R2-1b).
           prov = 'bundled'         iff  method == 'bundled'
           prov = 'real'            iff  method in ('executable_path', 'channel')
-          prov = 'firefox_camoufox' iff method == 'firefox_camoufox'
+          prov = method            iff  method in _FOREIGN_ENGINE_PROVENANCE (Firefox engine)
           Secondary sanity (R2-1b/1c): if binary_path is set, confirm it is NOT rooted
           under Patchright's bundled-chromium cache (self._playwright.chromium.executable_path
           dir); if it is, downgrade to 'bundled' — catches stale/wrong resolve.
@@ -2939,8 +2990,8 @@ class BrowserPool:
         Uses ENTERJOBS_DIAG_RUN_ID (inherited from run_json.py's env) as the run_id.
         """
         # ── B1 METHOD-FIRST discriminator (RT-1 + R2-1b) ──────────────────────
-        if method == "firefox_camoufox":
-            prov = "firefox_camoufox"
+        if method in _FOREIGN_ENGINE_PROVENANCE:
+            prov = method
         elif method == "bundled":
             prov = "bundled"
         elif method in ("executable_path", "channel"):
@@ -3007,7 +3058,7 @@ class BrowserPool:
 
         _status = (
             "REAL-CHROME" if prov == "real"
-            else "FIREFOX-CAMOUFOX" if prov == "firefox_camoufox"
+            else prov.upper().replace("_", "-") if prov in _FOREIGN_ENGINE_PROVENANCE
             else "BUNDLED-CHROMIUM"
         )
         _msg = (
@@ -3078,7 +3129,8 @@ class BrowserPool:
             accept_detection_risk = True
 
         prov = self._launch_provenance_detail or {}
-        channel_val = prov.get("channel") or os.getenv("BROWSER_CHANNEL", "chrome")
+        channel_val = prov.get("channel") or (
+            _engines.playwright_channel(_engines.preferred_channel_name()) or "")
         version_val = prov.get("version") or "unknown"
 
         risk_gate = {
@@ -3204,12 +3256,6 @@ class BrowserPool:
                 return
 
             try:
-                from anti_detection.browser_compat import (
-                    BROWSER_ENGINE,
-                    CAMOUFOX_AVAILABLE,
-                    PATCHRIGHT_AVAILABLE,
-                )
-
                 try:
                     from anti_detection.mysterium_proxy import get_dynamic_proxy_url
                     proxy_url = get_dynamic_proxy_url()
@@ -3217,145 +3263,162 @@ class BrowserPool:
                     proxy_url = os.getenv("SCRAPING_PROXY_URL") or os.getenv("PROXY_URL")
                 self._launched_proxy_url = proxy_url
 
-                # --- Tier 1: Camoufox (Firefox, C++ fingerprint spoofing) ---
-                if BROWSER_ENGINE == "camoufox" and CAMOUFOX_AVAILABLE:
-                    try:
-                        from camoufox.async_api import AsyncCamoufox
+                # The engine x channel matrix, resolved ONCE and logged with its
+                # reasons. need="ephemeral" is the widest need — every engine can
+                # launch() — so this is the only path the Firefox engine can ever
+                # reach; the persistent + CDP paths resolve their own, narrower
+                # needs, which is what keeps a Firefox driver out of the
+                # Chromium-only APIs. The plan reproduces the old inline cascade:
+                # the Firefox engine first when it is preferred and installed,
+                # falling through to the Chromium engine on a launch failure.
+                # Each Chromium engine then runs the RC-3 ladder below
+                # (executable_path -> real channel -> bundled), with the RC-3
+                # provenance record and the RC-6 bundled-risk gate.
+                resolution = _engines.resolve(need="ephemeral", host=_host)
+                _engines.log_resolution(resolution, logger)
 
-                        self._camoufox_ctx = AsyncCamoufox(
-                            headless=HEADLESS,
-                            proxy={"server": proxy_url} if proxy_url else None,
-                        )
-                        self._browser = await self._camoufox_ctx.__aenter__()
-                        self._started = True
-                        logger.info(
-                            "BrowserPool: Camoufox (Firefox) launched — C++ stealth active "
-                            f"(max_concurrent={MAX_CONCURRENT})"
-                        )
-                        # B1 (v0.1.61 WALLS): Camoufox-path provenance write.
-                        # This branch returns early (before the Patchright ladder), so
-                        # it must instrument its own provenance independently (RT-5/R2-1a).
-                        self._record_launch_provenance(
-                            "firefox_camoufox", None, None
-                        )
-                        return
-                    except Exception as e:
-                        fallback_engine = "patchright" if PATCHRIGHT_AVAILABLE else "playwright"
-                        logger.warning(
-                            "BrowserPool: Camoufox launch failed, falling back to %s: %s",
-                            fallback_engine,
-                            e,
-                        )
-                        self._camoufox_ctx = None
-                        self._browser = None
-
-                # --- Tier 2/3: Patchright (Chromium) or Playwright (Chromium) ---
-                from anti_detection.browser_compat import async_playwright
-
-                self._playwright = await async_playwright().start()
                 # OS-window sizing: keep the Chromium window from overflowing
                 # small laptop screens. Width/height = viewport + chrome margin
                 # (titlebar + tabs + address bar). Position offset (+20,+20)
                 # keeps the window off the screen edge so the user can grab the
                 # titlebar.
-                _channel, _launch_kwargs = self._build_launch_config(proxy_url)
+                _channel, _launch_kwargs = self._build_launch_config(proxy_url, resolution.channel)
                 # RC-3 / COMBO-FIX: separate executable_path from the base kwargs
                 # so each ladder rung passes EXACTLY the args it needs.
                 # Passing channel= AND executable_path= together on the first attempt
                 # caused benign Patchright channel-resolver failures on Windows.
-                # New ladder order:
+                # Ladder order (per Chromium engine in the resolved plan):
                 #   Rung 1: executable_path-only (real Chrome, no channel= to avoid
                 #            resolver conflict) — PRIMARY real-Chrome path.
-                #   Rung 2: channel-only (real Chrome via Patchright resolver, no
-                #            executable_path) — secondary / fallback resolver path.
-                #   Rung 3: bundled Chromium (last resort, loud warning) — detection risk.
+                #   Rung 2: the engine's resolved channel order (real channel via the
+                #            Patchright resolver, then bundled Chromium — last
+                #            resort, loud warning, detection risk).
+                # `_channel` is an engines channel NAME ('bundled' = no channel);
+                # provenance/warnings keep recording the Playwright value (None
+                # for bundled), exactly as before the engines layer.
+                _pw_channel = _engines.playwright_channel(_channel)
                 _exe = _launch_kwargs.get("executable_path")
                 _kw_base = {k: v for k, v in _launch_kwargs.items()
                             if k != "executable_path"}
-                _prov_method: Optional[str] = None
-                _prov_binary: Optional[str] = None
-                _last_exc: Optional[Exception] = None
+                _BUNDLED = _engines.channels.BUNDLED
 
-                # Rung 1 — executable_path-only (real Chrome, resolver-free)
-                if _exe:
-                    try:
-                        self._browser = await self._playwright.chromium.launch(
-                            executable_path=_exe, **_kw_base
-                        )
-                        _prov_method = "executable_path"
-                        _prov_binary = _exe
-                        logger.info(
-                            "BrowserPool: launched real Chrome via executable_path=%s", _exe
-                        )
-                    except Exception as e_exe:
-                        _last_exc = e_exe
-                        logger.debug(
-                            "BrowserPool: executable_path=%s launch failed (%s) "
-                            "— trying channel rung",
-                            _exe, e_exe,
-                        )
+                last_error = None
+                for _engine, _plan_channels in resolution.plan:
+                    _is_chromium = _engine.capabilities()["browser_family"] == "chromium"
+                    _driver = await _engine.start()
+                    _kwargs = _engine.normalize_launch_kwargs(
+                        _kw_base, headless=HEADLESS, proxy_url=proxy_url)
+                    _browser = None
+                    _used_channel = None
+                    _prov_method: Optional[str] = None
+                    _prov_binary: Optional[str] = None
 
-                # Rung 2 — channel-only (real Chrome via Patchright resolver)
-                if self._browser is None and _channel:
-                    try:
-                        self._browser = await self._playwright.chromium.launch(
-                            channel=_channel, **_kw_base
-                        )
-                        _prov_method = "channel"
-                        _prov_binary = None
-                        logger.info(
-                            "BrowserPool: launched real Chrome via channel=%s "
-                            "(executable_path rung failed: %s)",
-                            _channel, _last_exc,
-                        )
-                    except Exception as e_ch:
-                        _last_exc = e_ch
-                        logger.debug(
-                            "BrowserPool: channel=%s launch failed (%s) "
-                            "— falling back to bundled",
-                            _channel, e_ch,
-                        )
+                    # Rung 1 — executable_path-only (real Chrome, resolver-free)
+                    if _is_chromium and _exe:
+                        try:
+                            _browser = await _engine.launch(
+                                _driver, _BUNDLED, executable_path=_exe, **_kwargs)
+                            _used_channel = _channel
+                            _prov_method, _prov_binary = "executable_path", _exe
+                            logger.info(
+                                "BrowserPool: launched real Chrome via executable_path=%s", _exe
+                            )
+                        except Exception as e_exe:
+                            last_error = e_exe
+                            logger.debug(
+                                "BrowserPool: executable_path=%s launch failed (%s) "
+                                "— trying channel rung",
+                                _exe, e_exe,
+                            )
 
-                # Rung 3 — bundled Chromium (last resort)
-                if self._browser is None:
-                    self._emit_bundled_chromium_warning(
-                        _channel or "none",
-                        _last_exc or Exception("no channel or executable_path configured"),
+                    # Rung 2+ — the resolved channel order for this engine
+                    if _browser is None:
+                        for _ch in _plan_channels:
+                            if _is_chromium and _ch == _BUNDLED:
+                                # Rung 3 — bundled Chromium (last resort): never silent.
+                                self._emit_bundled_chromium_warning(
+                                    _pw_channel or "none",
+                                    last_error or Exception(
+                                        "no channel or executable_path configured"),
+                                )
+                            try:
+                                _browser = await _engine.launch(_driver, _ch, **_kwargs)
+                                _used_channel = _ch
+                                if _is_chromium:
+                                    _prov_method = "bundled" if _ch == _BUNDLED else "channel"
+                                else:
+                                    _prov_method = _engine_provenance_label(_engine)
+                                if _prov_method == "channel":
+                                    logger.info(
+                                        "BrowserPool: launched real Chrome via channel=%s "
+                                        "(executable_path rung failed: %s)",
+                                        _ch, last_error,
+                                    )
+                                break
+                            except Exception as e:
+                                last_error = e
+                                _next = resolution.next_after(_engine, _ch)
+                                logger.warning(
+                                    "BrowserPool: %s launch (channel=%s) failed (%s); falling back to %s",
+                                    _engine.name, _ch, e,
+                                    f"{_next[0]}/{_next[1]}" if _next else "nothing left to try")
+                    if _browser is None:
+                        await _engine.stop(_driver)
+                        continue
+
+                    self._engine = _engine
+                    if _engine.driver_is_playwright:
+                        self._playwright = _driver
+                    else:
+                        self._driver = (_engine, _driver)
+                    self._browser = _browser
+
+                    if not _is_chromium:
+                        # B1 (v0.1.61 WALLS): Firefox-engine provenance write. This
+                        # branch returns before the Chromium ladder's gate, so it
+                        # instruments its own provenance independently (RT-5/R2-1a).
+                        self._record_launch_provenance(_prov_method, None, None)
+                    else:
+                        # RC-3: record and emit provenance now that we know which binary launched.
+                        self._record_launch_provenance(_prov_method, _prov_binary, _pw_channel)
+
+                        # RC-6: agent-facing non-real-Chrome risk gate (dep: RC-3 provenance).
+                        # Default = ABORT when bundled Chromium was the only option.
+                        # On raise: close the just-launched browser so the pool stays in a
+                        # consistent "not started" state — caller can retry with override.
+                        try:
+                            self._gate_bundled_risk(
+                                _prov_method == "bundled", accept_detection_risk
+                            )
+                        except BundledChromiumRiskError:
+                            try:
+                                await self._browser.close()
+                            except Exception:
+                                pass
+                            self._browser = None
+                            raise
+
+                    self._started = True
+                    # BS-4: record PID best-effort (ephemeral browser — no profile dir
+                    # to anchor on, so _capture_browser_pid falls back to the youngest
+                    # chrome process heuristic). Chromium only, as before.
+                    if _is_chromium:
+                        self._launched_browser_pid = _capture_browser_pid(None)
+                    # `launch_note()` carries the tier marker the old line had —
+                    # "C++ stealth active" for the Firefox engine, empty for
+                    # Chromium — so operators can still grep the stealth tier.
+                    _note = _engine.launch_note()
+                    logger.info(
+                        f"BrowserPool: {_engine.capabilities()['browser_family']} launched via "
+                        f"{_engine.name}{' — ' + _note if _note else ''} "
+                        f"(channel={_used_channel}, "
+                        f"max_concurrent={MAX_CONCURRENT}, "
+                        f"browsers_path={os.getenv('PLAYWRIGHT_BROWSERS_PATH', 'default')}, "
+                        f"pid={self._launched_browser_pid!r})"
                     )
-                    self._browser = await self._playwright.chromium.launch(**_kw_base)
-                    _prov_method = "bundled"
-                    _prov_binary = None
-
-                # RC-3: record and emit provenance now that we know which binary launched.
-                self._record_launch_provenance(_prov_method, _prov_binary, _channel)
-
-                # RC-6: agent-facing non-real-Chrome risk gate (dep: RC-3 provenance).
-                # Default = ABORT when bundled Chromium was the only option.
-                # On raise: close the just-launched browser so the pool stays in a
-                # consistent "not started" state — caller can retry with override.
-                try:
-                    self._gate_bundled_risk(
-                        _prov_method == "bundled", accept_detection_risk
-                    )
-                except BundledChromiumRiskError:
-                    try:
-                        await self._browser.close()
-                    except Exception:
-                        pass
-                    self._browser = None
-                    raise
-
-                self._started = True
-                # BS-4: record PID best-effort (ephemeral browser — no profile dir
-                # to anchor on, so _capture_browser_pid falls back to the youngest
-                # chrome process heuristic).
-                self._launched_browser_pid = _capture_browser_pid(None)
-                logger.info(
-                    f"BrowserPool: Chromium launched via {BROWSER_ENGINE} "
-                    f"(max_concurrent={MAX_CONCURRENT}, "
-                    f"browsers_path={os.getenv('PLAYWRIGHT_BROWSERS_PATH', 'default')}, "
-                    f"pid={self._launched_browser_pid!r})"
-                )
+                    return
+                raise last_error if last_error is not None else _engines.NoEngineAvailable(
+                    f"no engine in the resolved plan could launch: {resolution.summary()}")
 
             except ImportError:
                 logger.error(
@@ -3403,18 +3466,29 @@ class BrowserPool:
                 logger.warning(f"BrowserPool: Error closing browser: {e}")
             self._browser = None
 
-        if self._camoufox_ctx is not None:
+        # The engine owns its driver's shutdown: __aexit__ for Camoufox's
+        # context manager, Playwright's .stop() for the chromium engines. BOTH
+        # slots are drained — the old code stopped whichever one it found first
+        # and leaked the other if a process held one of each.
+        if self._driver is not None:
+            _eng, _drv = self._driver
             try:
-                await self._camoufox_ctx.__aexit__(None, None, None)
+                await _eng.stop(_drv)
             except Exception as e:
-                logger.warning(f"BrowserPool: Error stopping Camoufox: {e}")
-            self._camoufox_ctx = None
-        elif self._playwright:
+                logger.warning(f"BrowserPool: Error stopping {_eng.name}: {e}")
+            self._driver = None
+        if self._playwright:
+            _eng = self._engine if (self._engine is not None
+                                    and self._engine.driver_is_playwright) else None
             try:
-                await self._playwright.stop()
+                if _eng is not None:
+                    await _eng.stop(self._playwright)
+                else:
+                    await self._playwright.stop()
             except Exception as e:
                 logger.warning(f"BrowserPool: Error stopping playwright: {e}")
             self._playwright = None
+        self._engine = None
 
         self._started = False
         logger.info("BrowserPool: Shutdown complete")
@@ -3557,12 +3631,20 @@ class BrowserPool:
             self._started = False
             await self.start(accept_detection_risk=accept_detection_risk)
 
-    def _build_launch_config(self, proxy_url: Optional[str]) -> "tuple[Optional[str], dict]":
+    def _build_launch_config(self, proxy_url: Optional[str],
+                             channel: Optional[str] = None) -> "tuple[str, dict]":
         """Build (channel, launch_kwargs) for Chromium — single source of truth
         shared by start() (ephemeral browser) and the persistent-profile launch.
 
-        Returns the resolved channel (or None for bundled) and the kwargs dict
-        of headless/args/proxy/downloads_path. launch_persistent_context()
+        `channel` is an engines CHANNEL NAME ('chrome' | 'chromium' | 'msedge' |
+        'bundled'); None means "whatever BROWSER_CHANNEL prefers", which is what
+        engines.preferred_channel_name() computes — identical to the
+        os.getenv("BROWSER_CHANNEL", "chrome") this used to read inline, with ""
+        still meaning the bundled browser. engines.playwright_channel() turns
+        'bundled' back into None at the launch boundary.
+
+        Returns that channel name and the kwargs dict of
+        headless/args/proxy/downloads_path. launch_persistent_context()
         accepts the same launch kwargs, so it can spread this dict directly.
         """
         vp_w = _LAUNCH_VP["width"]
@@ -3575,7 +3657,7 @@ class BrowserPool:
         # camera grant to Google Chrome. Real Chrome is also less
         # detectable (Patchright recommends it). BROWSER_CHANNEL="" (empty)
         # forces the bundled-Chromium path.
-        _channel = os.getenv("BROWSER_CHANNEL", "chrome").strip() or None
+        _channel = channel if channel is not None else _engines.preferred_channel_name()
         # Stealth-positive / harmless flags — always applied.
         # DO NOT try to strip --disable-blink-features=AutomationControlled.
         # Patchright's driver injects it UNCONDITIONALLY (chromiumSwitches.js), and on
@@ -3770,9 +3852,17 @@ class BrowserPool:
         if self._persistent_chrome_context is not None:
             return self._persistent_chrome_context
 
-        from anti_detection.browser_compat import async_playwright
+        # need="persistent" filters the matrix to engines whose
+        # capabilities()['supports_persistent_context'] is True — i.e. Chromium
+        # only. This path has ALWAYS been Chromium-only (it called
+        # .chromium.launch_persistent_context directly and never consulted
+        # BROWSER_ENGINE), so resolving the narrower need is what preserves that.
+        resolution = _engines.resolve(need="persistent", host=_host)
+        _engines.log_resolution(resolution, logger)
+        _engine = resolution.engine
         if self._playwright is None:
-            self._playwright = await async_playwright().start()
+            self._playwright = await _engine.start()
+        self._engine = _engine
 
         try:
             from anti_detection.mysterium_proxy import get_dynamic_proxy_url
@@ -3867,7 +3957,8 @@ class BrowserPool:
             elif _st in ("live", "unknown"):
                 raise RuntimeError(
                     f"profile {profile_name!r} at {profile_dir} is locked by a live Chrome "
-                    f"(SingletonLock state={_st}); close it or attach_pid to it instead")
+                    f"(see {'/'.join(_host.lock_names())}; state={_st}); "
+                    f"close it or attach_pid to it instead")
             # Take the same cross-process .ej_lease the pool slots use: SingletonLock only
             # appears once Chrome is up, so two processes launching one named profile could
             # both pass the check above. Idempotent for our own pid (re-attach/switch back).
@@ -3954,7 +4045,7 @@ class BrowserPool:
             profile_directory = detect_profile_directory(profile_dir)
         _mark_profile_clean(profile_dir, profile_directory or "Default")
 
-        _channel, launch_kwargs = self._build_launch_config(proxy_url)
+        _channel, launch_kwargs = self._build_launch_config(proxy_url, resolution.channel)
         launch_kwargs = dict(launch_kwargs)
         launch_kwargs["args"] = list(launch_kwargs.get("args", []))
         debug_port: Optional[int] = None
@@ -4001,88 +4092,39 @@ class BrowserPool:
         # RC-3 / COMBO-FIX: separate executable_path from base kwargs so each
         # rung passes EXACTLY the args it needs (same fix as start() ephemeral
         # path — avoids the benign channel+executable_path rejection on Windows).
+        # The ladder itself — Rung 1 executable_path, then the engine's resolved
+        # channel order (real channel, then bundled; a one-entry ['bundled'] plan
+        # is retried once, ruling R-B) — lives in _launch_persistent_over_plan(),
+        # and the LAST failure propagates exactly as before.
+        _pw_channel = _engines.playwright_channel(_channel)
         _exe_persistent = merged.get("executable_path")
         _merged_base = {k: v for k, v in merged.items() if k != "executable_path"}
 
-        async def _do_launch_persistent(channel, executable_path=None):
-            """Launch persistent context. Pass channel= OR executable_path=,
-            never both — keeps each rung clean (COMBO-FIX)."""
-            _kw = dict(_merged_base)
-            if executable_path:
-                _kw["executable_path"] = executable_path
-            if channel:
-                return await self._playwright.chromium.launch_persistent_context(
-                    profile_dir, channel=channel, **_kw
-                )
-            return await self._playwright.chromium.launch_persistent_context(
-                profile_dir, **_kw
+        def _on_bundled_rung(last_exc):
+            # Rung 3 — bundled Chromium (last resort): never silent.
+            self._emit_bundled_chromium_warning(
+                _pw_channel or "none",
+                last_exc or Exception("no channel or executable_path configured"),
             )
 
-        context = None
-        _pc_last_exc: Optional[Exception] = None
-        _pc_used_bundled = False  # RC-6: track whether we fell through to Rung 3
         # B1: track WHICH rung actually succeeded so the discriminator reports the
         # correct method even when Rung 1 fails and Rung 2 takes over.
-        # Sentinel values: "executable_path" | "channel" | "bundled" | None (not yet set)
-        _pc_winning_rung: Optional[str] = None
-
-        # Rung 1 — executable_path-only (real Chrome, resolver-free)
-        if _exe_persistent:
-            try:
-                context = await _do_launch_persistent(None, executable_path=_exe_persistent)
-                _pc_winning_rung = "executable_path"
-                logger.info(
-                    "BrowserPool: launched PERSISTENT Chrome via executable_path=%s "
-                    "profile=%s",
-                    _exe_persistent, profile_dir,
-                )
-            except Exception as e_exe_p:
-                _pc_last_exc = e_exe_p
-                logger.debug(
-                    "BrowserPool: PERSISTENT executable_path=%s failed (%s) "
-                    "— trying channel rung",
-                    _exe_persistent, e_exe_p,
-                )
-
-        # Rung 2 — channel-only (real Chrome via Patchright resolver)
-        if context is None and _channel:
-            try:
-                context = await _do_launch_persistent(_channel)
-                _pc_winning_rung = "channel"
-                logger.info(
-                    "BrowserPool: launched PERSISTENT Chrome via channel=%s profile=%s "
-                    "(executable_path rung failed: %s)",
-                    _channel, profile_dir, _pc_last_exc,
-                )
-            except Exception as e_ch_p:
-                _pc_last_exc = e_ch_p
-                logger.debug(
-                    "BrowserPool: PERSISTENT channel=%s failed (%s) "
-                    "— falling back to bundled",
-                    _channel, e_ch_p,
-                )
-
-        # Rung 3 — bundled Chromium (last resort)
-        if context is None:
-            self._emit_bundled_chromium_warning(
-                _channel or "none",
-                _pc_last_exc or Exception("no channel or executable_path configured"),
-            )
-            context = await _do_launch_persistent(None)
-            _pc_used_bundled = True
-            _pc_winning_rung = "bundled"
+        # Values: "executable_path" | "channel" | "bundled" | None (not yet set)
+        _pc_outcome: dict = {}
+        context = await _launch_persistent_over_plan(
+            _engine, self._playwright, profile_dir, resolution.plan[0][1], _merged_base,
+            executable_path=_exe_persistent, on_bundled=_on_bundled_rung,
+            outcome=_pc_outcome)
+        _pc_winning_rung: Optional[str] = _pc_outcome.get("rung")
+        _pc_used_bundled = _pc_winning_rung == "bundled"  # RC-6: fell through to Rung 3
 
         # B1 (v0.1.61 WALLS): persistent-context path provenance write — independent
         # of the ephemeral start() write (RT-5/R2-1a).  This path is the DEFAULT
         # apply launch; it NEVER calls start() so the ephemeral instrumentation
-        # at ~line 2785 does NOT fire here.  Determine the winning rung method.
+        # does NOT fire here.
         # guard_unset_only=False: the persistent-context path is definitive for this
         # session — its provenance MUST be recorded regardless of whether an ephemeral
         # call ran earlier in-process (e.g. BrowserPool.get() singleton).
-        #
-        # B1 detail-accuracy fix: use _pc_winning_rung (set at each successful launch
-        # above) instead of _exe_persistent truthiness — avoids the stale-resolve case
-        # where Rung 1 fails but _exe_persistent is still truthy when Rung 2 succeeds.
         try:
             if _pc_winning_rung == "bundled" or _pc_used_bundled:
                 _pc_prov_method = "bundled"
@@ -4098,7 +4140,7 @@ class BrowserPool:
                 _pc_prov_method = "bundled"
                 _pc_prov_binary = None
             self._record_launch_provenance(
-                _pc_prov_method, _pc_prov_binary, _channel,
+                _pc_prov_method, _pc_prov_binary, _pw_channel,
                 guard_unset_only=False,
             )
         except Exception as _b1_pc_exc:
@@ -4107,10 +4149,7 @@ class BrowserPool:
 
         # RC-6: agent-facing non-real-Chrome risk gate for the persistent-context
         # launch path. Mirrors the gate in start() — dep: RC-3 provenance on the
-        # pool (set during the parallel ephemeral path if start() ran first;
-        # if only the persistent path ran, _launch_provenance_detail may be None
-        # so _gate_bundled_risk falls back to env-var channel for context).
-        # On raise: close the context we just opened so no orphan process is left.
+        # pool. On raise: close the context we just opened so no orphan process is left.
         if _pc_used_bundled:
             try:
                 self._gate_bundled_risk(True, accept_detection_risk)
@@ -4277,8 +4316,8 @@ class BrowserPool:
         _ensure_persistent_chrome_context launch if this method raises.
 
         Design constraints (bugs 2/3/11, B-cdp):
-        - Uses Patchright's connect_over_cdp (confirmed at
-          _internal/patchright/_impl/_browser_type.py:177).
+        - Uses the CDP engine's connect_over_cdp (Patchright: confirmed at
+          its _impl/_browser_type.py:177).
         - Takes context[0] of the reattached browser — the same persistent
           profile context that was alive across the round boundary.
         - Re-applies STEALTH_INIT_SCRIPT so any new pages opened inside the
@@ -4313,7 +4352,10 @@ class BrowserPool:
         # This does NOT launch a new process; the returned Browser object wraps
         # the existing one.  Patchright API confirmed at:
         # _internal/patchright/_impl/_browser_type.py:177
-        browser = await self._playwright.chromium.connect_over_cdp(ws_endpoint)
+        # need="cdp": Chromium engines only (the Firefox engine exposes no CDP endpoint).
+        _cdp_resolution = _engines.resolve(need="cdp", host=_host)
+        _engines.log_resolution(_cdp_resolution, logger)
+        browser = await _cdp_resolution.engine.connect_over_cdp(self._playwright, ws_endpoint)
 
         # The surviving Chrome has exactly one persistent context — the profile
         # context that was open when the previous round's stdio-MCP died.
@@ -4377,10 +4419,16 @@ class BrowserPool:
         with, see record_launch). Returns its default context, now stored as the persistent
         context so the normal MCP init path wires listeners onto it. We only ever DISCONNECT from
         a browser we attached to — never close it."""
-        from anti_detection.browser_compat import async_playwright
+        # need="cdp" filters the matrix to engines whose
+        # capabilities()['supports_cdp_attach'] is True — Chromium only, which is
+        # what this path has always required (Camoufox exposes no CDP endpoint).
+        resolution = _engines.resolve(need="cdp", host=_host)
+        _engines.log_resolution(resolution, logger)
+        _engine = resolution.engine
         if self._playwright is None:
-            self._playwright = await async_playwright().start()
-        browser = await self._playwright.chromium.connect_over_cdp(f"http://127.0.0.1:{int(port)}")
+            self._playwright = await _engine.start()
+        self._engine = _engine
+        browser = await _engine.connect_over_cdp(self._playwright, f"http://127.0.0.1:{int(port)}")
         if not browser.contexts:
             try:
                 await browser.close()

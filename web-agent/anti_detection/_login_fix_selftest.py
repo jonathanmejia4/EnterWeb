@@ -1435,6 +1435,10 @@ def _run_l1carry():
                                side_effect=_sync_noop),
             _mock.patch("anti_detection.browser_compat.async_playwright",
                         return_value=_FakeAsyncPlaywright()),
+            # The driver now starts through the engines layer (engines.ChromiumEngine.start
+            # -> async_api()().start()), not the browser_compat shim — fake it there too.
+            _mock.patch.object(_bp._engines.ChromiumEngine, "async_api",
+                               lambda self: (lambda: _FakeAsyncPlaywright())),
         ):
             # Stub launch_persistent_context directly on FakePlaywright
             _ctx_b = _FakeContext()
@@ -1514,6 +1518,8 @@ def _run_l1carry():
                 _mock.patch.object(pool_c, "_build_context_kwargs", return_value={}),
                 _mock.patch("anti_detection.browser_compat.async_playwright",
                             return_value=_FakeAsyncPlaywright()),
+                _mock.patch.object(_bp._engines.ChromiumEngine, "async_api",
+                                   lambda self: (lambda: _FakeAsyncPlaywright())),
             ):
                 asyncio.run(pool_c._ensure_persistent_chrome_context())
         except RuntimeError as _e:

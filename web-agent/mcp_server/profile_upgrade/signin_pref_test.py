@@ -46,7 +46,7 @@ ok("merge: empty jar gets everything", len(bp.cookies_missing_from([], saved)) =
 # h. guarded writer
 name = "guardtest"; path = bp.named_cookie_json_path(name)
 big = [{"name": f"c{i}", "domain": ".x.com", "path": "/", "value": "v"} for i in range(36)]
-ok("writer creates the file (mode 600)", bp.write_named_cookie_json(name, big) == path and oct(os.stat(path).st_mode & 0o777) == "0o600")
+ok("writer creates the file (mode 600)", bp.write_named_cookie_json(name, big) == path and (os.name == "nt" or oct(os.stat(path).st_mode & 0o777) == "0o600"))  # NTFS has no POSIX mode bits
 ok("writer refuses a razed jar (4 < 36/2)", bp.write_named_cookie_json(name, big[:4]) is None and len(json.load(open(path))) == 36)
 ok("writer accepts a comparable jar and keeps .bak", bp.write_named_cookie_json(name, big[:30]) == path and len(json.load(open(path))) == 30 and len(json.load(open(path + ".bak"))) == 36)
 ok("writer: small existing file (<10) may be replaced", (bp.write_named_cookie_json("tiny", big[:5]) and bp.write_named_cookie_json("tiny", big[:1])) is not None)
