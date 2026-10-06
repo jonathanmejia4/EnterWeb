@@ -22,6 +22,17 @@ export BROWSER_CHANNEL="${BROWSER_CHANNEL:-chrome}"
 export BROWSER_VISIBLE="${BROWSER_VISIBLE:-1}"
 export SNAPSHOT_V2="${SNAPSHOT_V2:-1}"
 export ARSENAL_LOCAL="${ARSENAL_LOCAL:-1}"
+# Fully local skills + arsenal -- no server, no API key, zero outbound calls for either.
+# fetch_skill reads $PROJECT/skills/*.md off disk; query/append/record_arsenal_attempt
+# already go to the on-device SQLite (ARSENAL_LOCAL=1, seeded from ARSENAL_MD on first use
+# by mcp_server/_local_arsenal.py). See docs/RASPBERRY_PI.md "Fully local" section.
+export ENTERJOBS_DEV_LOCAL_SKILLS="${ENTERJOBS_DEV_LOCAL_SKILLS:-1}"
+export ENTERJOBS_SKILLS_LOCAL_DIR="${ENTERJOBS_SKILLS_LOCAL_DIR:-$PROJECT/skills}"
+export ARSENAL_MD="${ARSENAL_MD:-$PROJECT/arsenal/CUSTOM_FORM_ARSENAL.md}"
+# Belt-and-suspenders: skills_client.py's local-only branch (ENTERJOBS_DEV_LOCAL_SKILLS=1)
+# already refuses to reach the network code path at all, regardless of these -- but unset
+# them too so no stray config.yml/env key can even be *read* as a candidate by auth.py.
+unset ENTERJOBS_API_URL ENTERJOBS_SKILLS_API_URL ENTERJOBS_API_KEY ENTERLEADS_API_KEY
 export PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
 PY="${ENTERWEB_PYTHON:-}"
 [ -n "$PY" ] || { [ -x "$ENTERWEB/.venv-pi/bin/python" ] && PY="$ENTERWEB/.venv-pi/bin/python"; }

@@ -93,6 +93,14 @@ for f in "$HERE"/skills/*.md; do
   b="$(basename "$f")"
   if [ -e "$TARGET/.claude/commands/$b" ] && [ "$FORCE" != 1 ]; then echo "  keep existing skill $b (use --force to overwrite)"; else cp "$f" "$TARGET/.claude/commands/$b"; echo "  skill $b"; fi
 done
+# same skills, again, as the plain $TARGET/skills/ dir the MCP server's own fetch_skill tool
+# reads off disk (ENTERJOBS_SKILLS_LOCAL_DIR) -- this is what makes fetch_skill() fully local
+# with no server/API key, independent of the .claude/commands slash-command copy above.
+mkdir -p "$TARGET/skills"
+for f in "$HERE"/skills/*.md; do
+  b="$(basename "$f")"
+  if [ -e "$TARGET/skills/$b" ] && [ "$FORCE" != 1 ]; then echo "  keep existing skills/$b (use --force to overwrite)"; else cp "$f" "$TARGET/skills/$b"; echo "  skills/$b (fetch_skill local dir)"; fi
+done
 # .mcp.json — merge, never clobber other servers
 PI_CMD=""; [ "$PI" = 1 ] && PI_CMD="$HERE/platform/pi/bin/stealth-mcp"
 "$PY" - "$TARGET/.mcp.json" "$PYNAME" "$PI_CMD" "$TARGET" <<'PYEOF'
