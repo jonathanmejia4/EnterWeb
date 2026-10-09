@@ -8796,6 +8796,29 @@ async def _detach_session(close_context: bool = True, close_timeout: float = 6.0
     return notes
 
 
+async def _context_answers(timeout: float = 3.0) -> bool:
+    """True iff the live context still has an open tab that answers a trivial evaluate. A
+    Chrome closed or killed outside the tool leaves _context set but every page closed (or
+    unresponsive), which used to make attach_profile report already_current on a dead window.
+    A probe that fails while the profile's Chrome process still exists (e.g. a page blocked by
+    a JS alert) counts as alive, so a busy browser is never torn down."""
+    try:
+        pages = [p for p in _context.pages if not p.is_closed()] if _context is not None else []
+        if not pages:
+            return False
+        probe = _page if (_page is not None and _page in pages) else pages[0]
+        await asyncio.wait_for(probe.evaluate("1"), timeout)
+        return True
+    except Exception:
+        pass
+    try:
+        from anti_detection import browser_pool as bp
+        d = getattr(_pool, "_persistent_profile_dir", None) if _pool else None
+        return bool(d) and bp.find_chrome_pid_for_profile(d) is not None
+    except Exception:
+        return False
+
+
 def _current_profile_info() -> dict:
     from anti_detection import browser_pool as bp
     d = getattr(_pool, "_persistent_profile_dir", None) if _pool else None
@@ -8969,11 +8992,18 @@ async def attach_profile(name: str, set_default: bool = False) -> dict:
         notes.append(f"promoted {target} -> {canonical}")
         target = os.path.realpath(canonical)
     cur = _current_profile_info()
-    if cur["dir"] and os.path.realpath(cur["dir"]) == target and _context is not None:
+    stale = _context is not None and not await _context_answers()
+    if cur["dir"] and os.path.realpath(cur["dir"]) == target and _context is not None and not stale:
         return {"attached": True, "name": name, "dir": target, "already_current": True, **cur}
-    await _bounded(_snapshot_tab_state(), 5)
-    await _bounded(_snapshot_cookies_to_disk(), 8)
-    notes += await _detach_session(close_context=True)
+    if stale:
+        # Chrome was closed/killed outside the tool: the refs point at a dead window. Skip the
+        # snapshots (nothing to read; last_tabs.json is kept) and drop the refs quickly.
+        notes.append("previous browser was gone (closed outside the tool); relaunching")
+        notes += await _detach_session(close_context=True, close_timeout=2.0)
+    else:
+        await _bounded(_snapshot_tab_state(), 5)
+        await _bounded(_snapshot_cookies_to_disk(), 8)
+        notes += await _detach_session(close_context=True)
     pool = await BrowserPool.get()
     pool._requested_profile_dir = target
     pool._requested_profile_name = name
