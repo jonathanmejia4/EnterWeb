@@ -884,14 +884,42 @@ async def _enable_main_world_stealth(page) -> None:
     apply-session hot path). Calling CDP Runtime.enable fires Runtime.executionContextCreated
     events detectable by page JS — the canonical rebrowser/CreepJS "Runtime.enable" tell.
     Patchright's control path is intentionally Runtime.enable-free; this function MUST use
-    only Page.enable + Page.addScriptToEvaluateOnNewDocument (both already present below).
+    only Page.enable + Page.addScriptToEvaluateOnNewDocument (both already present below),
+    plus the single read-only Runtime.evaluate probe of STEALTH_MAIN_WORLD=auto (never Runtime.enable).
     Honest limit: full closure of Runtime.enable-class detection is inherent to any
     CDP-driven browser — eliminating it entirely requires a non-CDP control path, which is
     out of scope for this wave.
+
+    STEALTH_MAIN_WORLD = auto (default) | on | off. In `auto` the patch is applied ONLY when
+    the main world does not already report a native `false`: real Chrome 154 launched by
+    Patchright already reads navigator.webdriver === false natively, and patching it anyway
+    (prototype getter + Function.prototype.toString Proxy) is itself detectable — Google
+    sign-in rejects it with "This browser or app may not be secure" (measured 2026-10-09:
+    same launch, patch off -> password step; patch on -> rejected). The probe is a single
+    Runtime.evaluate (NOT Runtime.enable — the B5/6-b guard above still holds).
     """
+    mode = os.getenv("STEALTH_MAIN_WORLD", "auto").strip().lower()
+    if mode in ("0", "off", "false", "no"):
+        return
     try:
         from anti_detection.browser_pool import MAIN_WORLD_STEALTH_JS
         cdp = await _get_page_cdp_session(page)  # SB-01: pooled per-page session
+        if mode not in ("1", "on", "true", "yes"):
+            # Two attempts: a tab mid-navigation (e.g. fired from _on_new_page) can throw
+            # "Cannot find default execution context" once; only a confirmed non-false reading
+            # (or two failed probes) falls through to the injection.
+            for _attempt in range(2):
+                try:
+                    r = await cdp.send("Runtime.evaluate", {
+                        "expression": "typeof navigator.webdriver === 'boolean' && navigator.webdriver === false",
+                        "returnByValue": True,
+                    })
+                    if (r or {}).get("result", {}).get("value") is True:
+                        return  # already native false — patching would only add a detectable tell
+                    break
+                except Exception:
+                    if _attempt == 0:
+                        await asyncio.sleep(0.3)
         try:
             await cdp.send("Page.enable")
         except Exception:
@@ -2594,8 +2622,8 @@ async def _do_init_session():
             except Exception:
                 pass
         # Apply the main-world stealth patch (navigator.webdriver=false) to every open
-        # page — incl. tabs the persistent profile restored on launch. Unconditional
-        # (not gated on downloads): the main-world webdriver fix must always apply.
+        # page — incl. tabs the persistent profile restored on launch. Not gated on downloads;
+        # in STEALTH_MAIN_WORLD=auto it skips pages whose main world already reads a native false.
         try:
             await _enable_main_world_stealth(_p)
         except Exception:

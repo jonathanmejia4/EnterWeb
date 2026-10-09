@@ -221,7 +221,9 @@ def evaluate_audit(probe: dict, typing: list | None = None,
     # --disable-blink-features=AutomationControlled flag makes the main world report
     # `undefined` while the isolated patch shows `false`. Sites see the MAIN world, so the
     # gate must enforce it here. (Fixed by MAIN_WORLD_STEALTH_JS, injected via CDP — see
-    # browser_pool.py / _enable_main_world_stealth in stealth_browser.py.)
+    # browser_pool.py / _enable_main_world_stealth in stealth_browser.py.) As of Chrome 154
+    # the main world already reads a native `false`, so STEALTH_MAIN_WORLD=auto skips the patch
+    # — the patch itself trips Google sign-in ("This browser or app may not be secure").
     if main_world is not None:
         mw_wd = main_world.get("wd", "MISSING")
         mw_t = main_world.get("t")

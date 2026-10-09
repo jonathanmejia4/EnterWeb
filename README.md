@@ -243,6 +243,16 @@ EnterWeb/
 - **Google "browser may not be secure" wall:** `snapshot_page` reports a `security_wall`;
   `resolve_security_wall_login()` releases the profile, opens a plain un-automated Chrome on it for the
   human to sign in, waits for it to close, and relaunches the agent browser signed in.
+  **Before blaming the launch path, check the main-world patch.** Measured 2026-10-09 (Windows,
+  Chrome 154): every launch path — persistent, ephemeral, CDP attach, debug port on or off, warm or
+  fresh profile — reached Google's password step *without* the MCP's main-world patch, and every one was
+  rejected *with* it. The cause was `MAIN_WORLD_STEALTH_JS` (a `Navigator.prototype.webdriver` getter
+  plus a `Function.prototype.toString` Proxy, injected by `_enable_main_world_stealth`): the patch is
+  itself the tell. Chrome launched by Patchright already reads a native `navigator.webdriver === false`
+  in the main world, so `STEALTH_MAIN_WORLD=auto` (default) now injects only when the main world does
+  NOT already read a native false. Never force it `on` for Google work, and re-run this A/B (same
+  launch, patch on vs off, type only the email and press Next) before adding any new main-world
+  patch.
 - **Profile pool (opt-in):** `launch.py` pins one profile per workspace (`STEALTH_PROFILE_DIR`). If you
   unset that, each server instead leases the warmest free slot of a small pool (`STEALTH_PROFILE_POOL_SIZE`,
   default 5) via a `.ej_lease` marker so parallel sessions never share a Chrome profile;
@@ -341,7 +351,10 @@ sub-profile.
 (explicit Chrome binary for the `executable_path` rung) · `STEALTH_ACCEPT_BUNDLED_CHROMIUM=1` (the
 server refuses Patchright's bundled Chromium by default — a detection risk — opt in only when real
 Chrome can't be installed) · `POTATO_BROWSER=1` (RAM cap for weak machines, default off) ·
-`ENTERJOBS_WARM_PREFLIGHT=1` (check for a warm Google session before a run, default off).
+`ENTERJOBS_WARM_PREFLIGHT=1` (check for a warm Google session before a run, default off) ·
+`STEALTH_MAIN_WORLD=auto|on|off` (main-world `navigator.webdriver` patch; `auto`, the default, skips it
+when the page already reads a native `false` — the patch trips Google sign-in; `on` restores the old
+always-inject behavior).
 `ENTERJOBS_*` names are kept for compatibility with the upstream stack.
 
 **For tests only:** `ENTERWEB_HOST=macos|windows|linux` forces `hosts.resolve()` to return another
