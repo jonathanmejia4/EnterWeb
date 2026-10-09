@@ -1260,8 +1260,133 @@ async def _snapshot_tab_state() -> None:
             os.replace(tmp, tabs_path)
         except Exception:
             pass
+        # Per-profile "last tabs" for launch-time restore (STEALTH_RESTORE_TABS). Only a state
+        # holding at least one real http(s) tab is written, so a closing window (pages vanishing
+        # one by one) or an all-blank moment can never wipe the remembered set.
+        try:
+            _lt = _profile_tabs_path()
+            if _lt is not None and any((t.get("url") or "").startswith(_RESTORABLE_SCHEMES)
+                                       for t in new_state):
+                _tmp = Path(str(_lt) + ".tmp")
+                _tmp.write_text(json.dumps(new_state), encoding="utf-8")
+                os.replace(_tmp, _lt)
+        except Exception:
+            pass
     except Exception as e:
         logger.warning("_snapshot_tab_state failed: %s", e)
+
+
+# -- Last-tabs restore (STEALTH_RESTORE_TABS, default on) -----------------------------
+# _mark_profile_clean sets restore_on_startup=5 on purpose (BS-2: Chrome-NATIVE restore
+# reopened tabs in a second window outside the CDP session). Restore is therefore done
+# HERE, inside the controlled context: the tab set is remembered per profile in
+# <profile>/last_tabs.json (written by _snapshot_tab_state on close / profile switch /
+# restart, and debounced ~2s after any tab navigates or closes so a window the owner
+# closes by hand is still remembered), and re-opened by _restore_last_tabs on a fresh
+# persistent launch. STEALTH_RESTORE_TABS=0 restores the old one-blank-tab launch.
+_RESTORABLE_SCHEMES = ("http://", "https://")
+_RESTORE_TABS_MAX = 10
+_tab_snapshot_task = None
+
+
+def _restore_tabs_enabled() -> bool:
+    return os.getenv("STEALTH_RESTORE_TABS", "1").strip().lower() not in ("0", "off", "false", "no")
+
+
+def _profile_tabs_path() -> "Path | None":
+    d = getattr(_pool, "_persistent_profile_dir", None) if _pool else None
+    return (Path(d) / "last_tabs.json") if d else None
+
+
+def _schedule_tab_snapshot(delay: float = 2.0) -> None:
+    """Debounced snapshot after a tab navigates/closes. Skips entirely when the context is
+    gone or holds no real tab (so window teardown never overwrites the remembered set)."""
+    global _tab_snapshot_task
+    if not _restore_tabs_enabled():
+        return
+    try:
+        if _tab_snapshot_task is not None and not _tab_snapshot_task.done():
+            _tab_snapshot_task.cancel()
+
+        async def _run():
+            try:
+                await asyncio.sleep(delay)
+                if _context is None:
+                    return
+                if not any((p.url or "").startswith(_RESTORABLE_SCHEMES)
+                           for p in _context.pages if not p.is_closed()):
+                    return
+                await _snapshot_tab_state()
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                pass
+
+        _tab_snapshot_task = asyncio.get_event_loop().create_task(_run())
+    except Exception:
+        pass
+
+
+def _watch_page_for_tab_snapshot(page) -> None:
+    try:
+        page.on("framenavigated",
+                lambda fr, _p=page: _schedule_tab_snapshot() if fr == _p.main_frame else None)
+        page.on("close", lambda *_a: _schedule_tab_snapshot())
+    except Exception:
+        pass
+
+
+async def _restore_last_tabs() -> int:
+    """Fresh persistent launch: re-open the profile's remembered tabs inside the controlled
+    context. Runs only when nothing real is open yet (a launch is one about:blank page), so
+    it never duplicates tabs. The blank launch page becomes the first remembered tab, the
+    rest open as new pages, and the tab that was current becomes _page. Best-effort; returns
+    the number of tabs opened."""
+    global _page
+    if not _restore_tabs_enabled() or _context is None:
+        return 0
+    path = _profile_tabs_path()
+    if path is None or not path.exists():
+        return 0
+    try:
+        live = [p for p in _context.pages if not p.is_closed()]
+        if any((p.url or "").startswith(_RESTORABLE_SCHEMES) for p in live):
+            return 0
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        tabs, seen = [], set()
+        for t in saved if isinstance(saved, list) else []:
+            u = (t or {}).get("url") or ""
+            if u.startswith(_RESTORABLE_SCHEMES) and u not in seen:
+                seen.add(u)
+                tabs.append(t)
+        tabs = tabs[:_RESTORE_TABS_MAX]
+        if not tabs:
+            return 0
+        opened, current, first = 0, None, None
+        for i, t in enumerate(tabs):
+            try:
+                pg = live[0] if (i == 0 and live) else await _context.new_page()
+                await pg.goto(t["url"], wait_until="commit", timeout=20_000)
+                opened += 1
+                first = first or pg
+                if t.get("is_current"):
+                    current = pg
+            except Exception as e:
+                logger.debug("restore tab %s failed: %s", t.get("url"), e)
+        target = current or first
+        if target is not None and not target.is_closed():
+            _page = target
+            _page.set_default_timeout(30_000)
+            try:
+                await _page.bring_to_front()
+            except Exception:
+                pass
+        if opened:
+            logger.info("Restored %d last tab(s) from %s", opened, path)
+        return opened
+    except Exception as e:
+        logger.warning("last-tabs restore skipped: %s", e)
+        return 0
 
 
 async def _snapshot_cookies_to_disk() -> "str | None":
@@ -2333,6 +2458,7 @@ async def _do_init_session():
     # Passive new-tab listener — logs when a new tab opens so Claude
     # knows to call list_tabs() + switch_to_tab(index). No auto-switch.
     def _on_new_page(new_page):
+        _watch_page_for_tab_snapshot(new_page)
         # Save downloads triggered on this NEW tab under their real filename.
         # `download` is a PAGE event in Playwright/Patchright, so it must be
         # attached per page (a context-level handler never fires).
@@ -2634,6 +2760,12 @@ async def _do_init_session():
             await _install_request_blocking(_p)
         except Exception:
             pass
+        _watch_page_for_tab_snapshot(_p)
+
+    # Last-tabs restore: re-open the profile's remembered tabs inside THIS context (the
+    # launch page above already has its handlers; new pages get theirs via _on_new_page).
+    if STEALTH_PERSISTENT:
+        await _restore_last_tabs()
 
     # W3P4: Wire the passive request counter on the ACTIVE page only (not every
     # open tab — the counter tracks actions on the focused page).  Only wired
@@ -6603,6 +6735,8 @@ async def close_browser() -> dict:
     if _cdp_session_is_reconnect:
         logger.info("CB6: per-round CDP disconnect — deferring snapshot to CB5 real close")
     else:
+        # Remember the open tabs (per profile) so the next launch re-opens them.
+        await _bounded(_snapshot_tab_state(), 5)
         try:
             path = await _snapshot_cookies_to_disk()
             fp_ok = False

@@ -352,6 +352,11 @@ sub-profile.
 server refuses Patchright's bundled Chromium by default — a detection risk — opt in only when real
 Chrome can't be installed) · `POTATO_BROWSER=1` (RAM cap for weak machines, default off) ·
 `ENTERJOBS_WARM_PREFLIGHT=1` (check for a warm Google session before a run, default off) ·
+`STEALTH_RESTORE_TABS=1` (default; a fresh persistent launch re-opens the profile's last tabs from
+`<profile>/last_tabs.json` inside the controlled window — never Chrome-native restore, which BS-2
+showed opens a second window outside CDP; the list is saved on close, profile switch, and ~2 s after
+any tab navigates or closes, so a hand-closed or killed window is still remembered; `0` = the old
+one-blank-tab launch) ·
 `STEALTH_MAIN_WORLD=auto|on|off` (main-world `navigator.webdriver` patch; `auto`, the default, skips it
 when the page already reads a native `false` — the patch trips Google sign-in; `on` restores the old
 always-inject behavior).
