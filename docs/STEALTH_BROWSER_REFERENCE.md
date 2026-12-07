@@ -409,7 +409,7 @@ The authoritative count is `grep -c '^@mcp.tool' web-agent/mcp_server/stealth_br
 - **Login walls:** `resolve_security_wall_login` (Google "browser may not be secure": plain un-automated Chrome handoff on the same profile; the human signs in)
 - **Chrome dialogs:** `chrome_dialogs` · `chrome_dialog_click` (relay + click for browser-chrome-level dialogs, e.g. managed-account notices, that the DOM/CDP layer can't see directly)
 - **Mouse buttons:** `click_element` · `click_in_iframe` · `mouse_in_iframe` take `button` (`left` default · `right` · `middle`) and `click_count` (2 = double-click); a right click is a trusted CDP click that fires a real `contextmenu`
-- **Permissions:** `grant_permissions` (origin-scoped, default clipboard-read + clipboard-write; grant the top page's origin — Chrome checks it for cross-origin iframes too; `*` refused) · `clear_permissions`
+- **Permissions:** `grant_permissions` (origin-scoped, default clipboard-read + clipboard-write; grant the top page's origin — Chrome checks it for cross-origin iframes too; `*` refused; it is an OVERRIDE — every permission not granted to that origin reads as denied (geolocation, camera, microphone, notifications… flip prompt → denied) until `clear_permissions` or a restart, so call `clear_permissions` when done) · `clear_permissions`
 - **Low-level:** `browser_evaluate` · `dispatch_event` · `enable_user_interaction` · `cookie_export` · `cookie_import` · `clear_cookies` · `show_file_preview` · `network_log_start` · `network_log_drain`
 - **CAPTCHA:** `solve_captcha`
 - **Downloads:** `list_downloads`

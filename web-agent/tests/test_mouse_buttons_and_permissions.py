@@ -348,6 +348,48 @@ def test_grant_accepts_full_url_and_defaults_to_current_tab_origin(env):
     _run(env, _tool(env.sb, "clear_permissions")())
 
 
+_STATES = """async () => { const o = {};
+  for (const n of ['clipboard-read', 'geolocation', 'notifications', 'camera']) {
+    o[n] = (await navigator.permissions.query({name: n})).state; }
+  return o; }"""
+
+
+def test_grant_is_an_override_that_denies_unlisted_until_cleared(env):
+    # Pinned Chromium behaviour the docstring warns about: a clipboard-only grant flips every
+    # other permission of that origin from "prompt" to "denied" until clear_permissions().
+    _load(env)
+    g = _tool(env.sb, "grant_permissions")
+    _run(env, _tool(env.sb, "clear_permissions")())
+    fresh = _run(env, env.page.evaluate(_STATES))
+    assert set(fresh.values()) == {"prompt"}, fresh
+    assert _run(env, g(env.origin))["granted"] is True
+    after = _run(env, env.page.evaluate(_STATES))
+    assert after == {"clipboard-read": "granted", "geolocation": "denied",
+                     "notifications": "denied", "camera": "denied"}, after
+    assert _run(env, g(env.origin, ["geolocation"]))["granted"] is True  # adds to the set
+    more = _run(env, env.page.evaluate(_STATES))
+    assert more["clipboard-read"] == "granted" and more["geolocation"] == "granted"
+    _run(env, _tool(env.sb, "clear_permissions")())
+    assert _run(env, env.page.evaluate(_STATES)) == fresh
+
+
+def test_bad_origin_rejected_before_liveness_guard(env, monkeypatch):
+    calls = []
+
+    async def _guard():
+        calls.append(1)
+        return None
+
+    monkeypatch.setattr(env.sb, "_require_alive_browser", _guard)
+    g = _tool(env.sb, "grant_permissions")
+    for bad in ("*", "ftp://x.com", "http://[bad", "nonsense"):
+        r = _run(env, g(bad))
+        assert r["granted"] is False and r["error"], (bad, r)
+    r = _run(env, g(env.origin, [["clipboard-read"]]))
+    assert r["granted"] is False and "list of names" in r["error"]
+    assert calls == []
+
+
 def test_grant_rejects_global_and_unknown(env):
     g = _tool(env.sb, "grant_permissions")
     for bad in ("*", "not a url", "file:///C:/x", "chrome://settings"):

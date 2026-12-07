@@ -8603,13 +8603,23 @@ async def grant_permissions(origin: str = "", permissions: list = None) -> dict:
             accelerometer, gyroscope, magnetometer, payment-handler, storage-access,
             local-fonts, local-network-access, screen-wake-lock.
 
+    SIDE EFFECT — this is an OVERRIDE, not a single allow: once any grant is made for
+    an origin, every permission NOT granted to it reads as DENIED there (e.g. after a
+    clipboard-only grant, geolocation / camera / microphone / notifications flip from
+    "prompt" to "denied", so the site can no longer even ask). Later calls for the
+    same origin add to the granted set. The override stays until clear_permissions()
+    or a browser restart — so call clear_permissions() when the task is done.
+
     Grants last for this browser session; call again after restart_browser /
-    attach_profile. clear_permissions() revokes them.
+    attach_profile.
     Returns: {granted: bool, origin: str | null, permissions: list, error: str | null}
     """
     perms = ["clipboard-read", "clipboard-write"] if permissions is None else permissions
     if isinstance(perms, str):
         perms = [perms]
+    if not isinstance(perms, (list, tuple)) or not all(isinstance(p, str) for p in perms):
+        return {"granted": False, "origin": None, "permissions": [],
+                "error": f"permissions must be a list of names, got {permissions!r}"[:500]}
     perms = list(dict.fromkeys(perms))  # de-dupe, keep order
     if not perms:
         return {"granted": False, "origin": None, "permissions": [],
@@ -8618,17 +8628,22 @@ async def grant_permissions(origin: str = "", permissions: list = None) -> dict:
     if unknown:
         return {"granted": False, "origin": None, "permissions": perms,
                 "error": f"unknown permission(s) {unknown}; allowed: {list(_GRANTABLE_PERMISSIONS)}"}
+    explicit = bool((origin or "").strip())
+    if explicit:
+        # Validate a caller-supplied origin before the liveness guard, so a bad
+        # origin can never trigger the guard's browser self-heal.
+        norm, bad = _permission_origin(origin)
+        if bad:
+            return {"granted": False, "origin": None, "permissions": perms, "error": bad}
     err = await _require_alive_browser()
     if err:
         return err
-    target = origin
-    if not (origin or "").strip():
-        target = _page.url
-    norm, bad = _permission_origin(target)
-    if bad:
-        if not (origin or "").strip():
-            bad = f"current tab has no http(s) origin ({target!r}); pass origin explicitly"
-        return {"granted": False, "origin": None, "permissions": perms, "error": bad}
+    if not explicit:
+        norm, bad = _permission_origin(_page.url)
+        if bad:
+            return {"granted": False, "origin": None, "permissions": perms,
+                    "error": f"current tab has no http(s) origin ({_page.url!r}); "
+                             f"pass origin explicitly"}
     try:
         await _context.grant_permissions(perms, origin=norm)
         return {"granted": True, "origin": norm, "permissions": perms, "error": None}
@@ -8640,7 +8655,9 @@ async def grant_permissions(origin: str = "", permissions: list = None) -> dict:
 @measure_tool
 async def clear_permissions() -> dict:
     """Revoke every permission granted with grant_permissions, on all origins of this
-    browser session (the browser API has no per-origin revoke).
+    browser session (the browser API has no per-origin revoke). This also lifts the
+    "everything not granted reads as denied" override grant_permissions leaves on an
+    origin — call it when the task that needed the grant is done.
 
     Returns: {cleared: bool, error: str | null}
     """
