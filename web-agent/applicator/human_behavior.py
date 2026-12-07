@@ -242,20 +242,23 @@ async def human_fill_locator(page, locator, value: str, max_type_chars: int = 15
         await locator.fill(value, timeout=5000)  # deliberate clear, or long-form paste
 
 
-async def human_click(page, selector: str) -> None:
+async def human_click(page, selector: str, button: str = "left", click_count: int = 1) -> None:
     """Click an element with natural mouse movement and random offset.
 
     Moves to the element with jittery hand-tremor path, hovers briefly,
     then clicks at a slightly offset position within the bounding box.
+
+    button: "left" (default) | "right" | "middle"; click_count: 1 (default), 2 = double-click.
+    Both go through the trusted CDP mouse, so a right click fires a real `contextmenu`.
     """
     element = await page.query_selector(selector)
     if not element:
-        await page.click(selector)
+        await page.click(selector, button=button, click_count=click_count)
         return
 
     box = await element.bounding_box()
     if not box:
-        await page.click(selector)
+        await page.click(selector, button=button, click_count=click_count)
         return
 
     # Click within the element with random offset (not dead center)
@@ -264,7 +267,7 @@ async def human_click(page, selector: str) -> None:
 
     await human_mouse_move(page, x, y)
     await random_delay(0.1, 0.3)
-    await page.mouse.click(x, y)
+    await page.mouse.click(x, y, button=button, click_count=click_count)
 
 
 async def human_scroll(page, direction: str = "down") -> None:

@@ -4363,14 +4363,33 @@ async def fill_field(selector: str, value: str, use_autocomplete: bool = False, 
     }
 
 
+_MOUSE_BUTTONS = ("left", "right", "middle")
+
+
+def _mouse_args_error(button, click_count) -> "str | None":
+    """Validate the shared button/click_count arguments of the click tools; None when valid."""
+    if button not in _MOUSE_BUTTONS:
+        return f"button must be one of {list(_MOUSE_BUTTONS)}, got {button!r}"
+    if isinstance(click_count, bool) or not isinstance(click_count, int) or click_count < 1:
+        return f"click_count must be an integer >= 1, got {click_count!r}"
+    return None
+
+
 @mcp.tool()
 @measure_tool
-async def click_element(selector: str = "", stable_id: str = "", commit_select: bool = False) -> dict:
+async def click_element(selector: str = "", stable_id: str = "", commit_select: bool = False,
+                        button: str = "left", click_count: int = 1) -> dict:
     """Click an element with human-like mouse movement.
 
     Provide either `selector` (CSS) or `stable_id` (from snapshot_page v2, e.g., "b1").
     If both given, selector wins. If only stable_id, looks up the current selector
     via the element registry (populated by snapshot_page v2).
+
+    button: "left" (default) | "right" | "middle". "right" opens the page's context menu
+    (fires a real, trusted `contextmenu` — e.g. right-click an Excel sheet tab).
+    click_count: 1 (default); 2 = double-click (fires `dblclick`), 3 = triple-click.
+    Non-default buttons/counts never fall back to the JS el.click() path (it can only
+    send one left click); a timed-out trusted click then reports clicked:false.
 
     commit_select=True (opt-in, Arsenal Ladder E): after the human click, also fire the
     react-select-friendly pointerdown/mousedown/mouseup/click sequence so a portal
@@ -4380,6 +4399,11 @@ async def click_element(selector: str = "", stable_id: str = "", commit_select: 
     Default False keeps the standard click semantics byte-identical.
     """
     global _element_registry
+    bad = _mouse_args_error(button, click_count)
+    if bad:
+        return {"clicked": False, "error": bad}
+    if commit_select and button != "left":
+        return {"clicked": False, "error": "commit_select only applies to a left click"}
     if not selector and not stable_id:
         return {"clicked": False, "error": "must provide selector or stable_id"}
     if not selector:
@@ -4463,7 +4487,7 @@ async def click_element(selector: str = "", stable_id: str = "", commit_select: 
             pass  # BEFOREUNLOAD / detached / page-gone — swallow silently
 
     try:
-        await human_click(_page, selector)
+        await human_click(_page, selector, button=button, click_count=click_count)
         if commit_select:
             # Ladder E — fire the explicit pointer/mouse sequence react-select listens
             # for, then detect commit by the option/listbox detaching.
@@ -4545,6 +4569,16 @@ async def click_element(selector: str = "", stable_id: str = "", commit_select: 
                 "error": f"ambiguous locator ({count} matches)",
                 "diagnostic": diag,
                 "first_3_signatures": sigs,
+            }
+
+        if count == 1 and (button != "left" or click_count != 1):
+            # el.click() can only send one left click — never substitute it for a
+            # right/middle/double click the caller asked for.
+            return {
+                "clicked": False,
+                "error": f"{e} (JS fallback skipped: it cannot send button={button!r}, "
+                         f"click_count={click_count})",
+                "diagnostic": diag,
             }
 
         if count == 1:
@@ -5020,11 +5054,19 @@ async def pick_and_refill_cascade(
 
 @mcp.tool()
 @measure_tool
-async def click_in_iframe(iframe_selector: str, element_selector: str) -> dict:
+async def click_in_iframe(iframe_selector: str, element_selector: str,
+                          button: str = "left", click_count: int = 1) -> dict:
     """Click an element inside an iframe (hCaptcha checkbox, Greenhouse embed, etc).
     iframe_selector: CSS for the iframe (e.g., "iframe[src*='hcaptcha']")
     element_selector: CSS for the element INSIDE the iframe (e.g., "#checkbox")
+    button: "left" (default) | "right" | "middle" — "right" fires a real, trusted
+            `contextmenu` inside the frame (e.g. an Excel Online sheet tab menu)
+    click_count: 1 (default); 2 = double-click (fires `dblclick`)
+    Works for same-origin and cross-origin (out-of-process) iframes.
     Returns: {clicked, error}"""
+    bad = _mouse_args_error(button, click_count)
+    if bad:
+        return {"clicked": False, "error": bad}
     err = await _require_alive_browser()
     if err:
         return err
@@ -5036,7 +5078,7 @@ async def click_in_iframe(iframe_selector: str, element_selector: str) -> dict:
             await element.scroll_into_view_if_needed(timeout=3000)
         except Exception:
             pass  # best-effort; if scroll fails, still attempt the click
-        await element.click(timeout=10_000)
+        await element.click(timeout=10_000, button=button, click_count=click_count)
         return {"clicked": True, "error": None}
     except Exception as e:
         return {"clicked": False, "error": str(e)}
@@ -5192,15 +5234,23 @@ async def drag_in_iframe(iframe_selector: str, source_selector: str,
 
 @mcp.tool()
 @measure_tool
-async def mouse_in_iframe(iframe_selector: str, action: str, x: int, y: int) -> dict:
+async def mouse_in_iframe(iframe_selector: str, action: str, x: int, y: int,
+                          button: str = "left", click_count: int = 1) -> dict:
     """Raw mouse event inside an iframe at specific pixel coordinates.
-    For canvas-based CAPTCHAs where DOM selectors don't exist.
+    For canvas-based CAPTCHAs / canvas apps where DOM selectors don't exist.
     iframe_selector: CSS for the iframe (e.g., 'iframe[title="hCaptcha challenge"]')
     action: 'down' | 'move' | 'up' | 'click'
     x: X coordinate relative to the iframe's top-left corner
     y: Y coordinate relative to the iframe's top-left corner
+    button: 'left' (default) | 'right' | 'middle' — used by down/up/click. A right
+            'click' (or right down → up) fires a real, trusted `contextmenu`.
+    click_count: 1 (default); with 'click', 2 = double-click (fires `dblclick`). With
+            'down'/'up' it sets the event's click count (send 1 then 2 for a manual dblclick).
     For drag: call down → move (1-3 times) → up in sequence.
     Returns: {done, error}"""
+    bad = _mouse_args_error(button, click_count)
+    if bad:
+        return {"done": False, "error": bad}
     err = await _require_alive_browser()
     if err:
         return err
@@ -5220,16 +5270,16 @@ async def mouse_in_iframe(iframe_selector: str, action: str, x: int, y: int) -> 
         if action == "down":
             await _page.mouse.move(abs_x, abs_y)
             await asyncio.sleep(0.1)
-            await _page.mouse.down()
+            await _page.mouse.down(button=button, click_count=click_count)
         elif action == "move":
             await _page.mouse.move(abs_x, abs_y, steps=random.randint(5, 15))
             await asyncio.sleep(random.uniform(0.05, 0.15))
         elif action == "up":
             await _page.mouse.move(abs_x, abs_y, steps=random.randint(3, 8))
             await asyncio.sleep(0.1)
-            await _page.mouse.up()
+            await _page.mouse.up(button=button, click_count=click_count)
         elif action == "click":
-            await _page.mouse.click(abs_x, abs_y)
+            await _page.mouse.click(abs_x, abs_y, button=button, click_count=click_count)
         else:
             return {"error": f"Unknown action: {action}. Use down/move/up/click"}
 
@@ -8497,6 +8547,111 @@ async def clear_cookies(domains: list = None) -> dict:
         }
     except Exception as e:
         return {"cleared": 0, "remaining": 0, "snapshot_updated": False, "error": str(e)[:500]}
+
+
+# Every name BrowserContext.grant_permissions accepts on Chromium (Patchright/Playwright 1.62).
+_GRANTABLE_PERMISSIONS = (
+    "clipboard-read", "clipboard-write", "geolocation", "notifications", "camera",
+    "microphone", "midi", "midi-sysex", "background-sync", "ambient-light-sensor",
+    "accelerometer", "gyroscope", "magnetometer", "payment-handler", "storage-access",
+    "local-fonts", "local-network-access", "screen-wake-lock",
+)
+
+
+def _permission_origin(origin: str) -> "tuple[str | None, str | None]":
+    """Reduce `origin` (a bare origin or any URL on the site) to scheme://host[:port].
+
+    Returns (origin, None) or (None, error). Only http(s) origins are accepted: a global
+    ('*') grant is refused on purpose — permissions are always scoped to one site.
+    """
+    raw = (origin or "").strip()
+    if raw == "*":
+        return None, "global (all-origins) grants are not allowed; pass one site origin"
+    try:
+        parts = urlparse(raw)
+        port = parts.port
+    except ValueError as e:
+        return None, f"bad origin {origin!r}: {e}"
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        return None, f"origin must be an http(s) origin like https://example.com, got {origin!r}"
+    host = parts.hostname
+    if ":" in host:  # IPv6 literal
+        host = f"[{host}]"
+    if port is not None and port != {"http": 80, "https": 443}[parts.scheme]:
+        host = f"{host}:{port}"
+    return f"{parts.scheme}://{host}", None
+
+
+@mcp.tool()
+@measure_tool
+async def grant_permissions(origin: str = "", permissions: list = None) -> dict:
+    """Grant browser permissions to ONE site origin (never all sites).
+
+    Needed when a web app asks the browser for a permission the agent cannot click
+    through — e.g. Excel Online's "Copy Sheet" / "Paste Sheet" and any page that reads
+    the clipboard need clipboard-read + clipboard-write for the site.
+
+    origin: the site's origin, e.g. "https://contoso.sharepoint.com". A full URL is
+            accepted and reduced to its origin; empty = the current tab's origin.
+            '*' (all origins) is refused. Grant the TOP page's origin (the address-bar
+            site): for an app inside a cross-origin iframe (Excel Online inside
+            SharePoint) Chrome checks the top-level origin, so granting only the
+            iframe's origin does nothing. The default (current tab) does this right.
+    permissions: names to grant; default ["clipboard-read", "clipboard-write"]. Allowed:
+            clipboard-read, clipboard-write, geolocation, notifications, camera,
+            microphone, midi, midi-sysex, background-sync, ambient-light-sensor,
+            accelerometer, gyroscope, magnetometer, payment-handler, storage-access,
+            local-fonts, local-network-access, screen-wake-lock.
+
+    Grants last for this browser session; call again after restart_browser /
+    attach_profile. clear_permissions() revokes them.
+    Returns: {granted: bool, origin: str | null, permissions: list, error: str | null}
+    """
+    perms = ["clipboard-read", "clipboard-write"] if permissions is None else permissions
+    if isinstance(perms, str):
+        perms = [perms]
+    perms = list(dict.fromkeys(perms))  # de-dupe, keep order
+    if not perms:
+        return {"granted": False, "origin": None, "permissions": [],
+                "error": "no permissions given"}
+    unknown = [p for p in perms if p not in _GRANTABLE_PERMISSIONS]
+    if unknown:
+        return {"granted": False, "origin": None, "permissions": perms,
+                "error": f"unknown permission(s) {unknown}; allowed: {list(_GRANTABLE_PERMISSIONS)}"}
+    err = await _require_alive_browser()
+    if err:
+        return err
+    target = origin
+    if not (origin or "").strip():
+        target = _page.url
+    norm, bad = _permission_origin(target)
+    if bad:
+        if not (origin or "").strip():
+            bad = f"current tab has no http(s) origin ({target!r}); pass origin explicitly"
+        return {"granted": False, "origin": None, "permissions": perms, "error": bad}
+    try:
+        await _context.grant_permissions(perms, origin=norm)
+        return {"granted": True, "origin": norm, "permissions": perms, "error": None}
+    except Exception as e:
+        return {"granted": False, "origin": norm, "permissions": perms, "error": str(e)[:500]}
+
+
+@mcp.tool()
+@measure_tool
+async def clear_permissions() -> dict:
+    """Revoke every permission granted with grant_permissions, on all origins of this
+    browser session (the browser API has no per-origin revoke).
+
+    Returns: {cleared: bool, error: str | null}
+    """
+    err = await _require_alive_browser()
+    if err:
+        return err
+    try:
+        await _context.clear_permissions()
+        return {"cleared": True, "error": None}
+    except Exception as e:
+        return {"cleared": False, "error": str(e)[:500]}
 
 
 @mcp.tool()

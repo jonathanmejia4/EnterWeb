@@ -293,10 +293,11 @@ forms: `fill_field` `click_element` `select_option` `pick_from_dropdown` `pick_a
 `fill_standard_fields` `fill_quick_answers` `get_custom_questions` `fill_custom_answer`
 `find_and_click_apply` `extract_application_instructions` `organic_navigate` `show_file_preview` · iframes: `click_in_iframe` `fill_in_iframe`
 `select_option_in_iframe` `press_key_in_iframe` `drag_in_iframe` `mouse_in_iframe` `scroll_in_iframe`
-`get_iframe_content` `upload_file_in_iframe` · uploads: `upload_file` `upload_file_smart`
+`get_iframe_content` `upload_file_in_iframe` (`click_element`, `click_in_iframe` and `mouse_in_iframe`
+take `button` = left/right/middle and `click_count` for right- and double-clicks) · uploads: `upload_file` `upload_file_smart`
 `upload_file_drag_drop` `upload_file_via_xhr` `upload_file_os_dialog` · session/profiles:
 `list_profiles` `attach_profile` `save_profile` `set_default_profile` `attach_pid` `cookie_export`
-`cookie_import` `clear_cookies` `restart_browser` `reconnect_browser` `switch_session` `close_browser`
+`cookie_import` `clear_cookies` `grant_permissions` `clear_permissions` `restart_browser` `reconnect_browser` `switch_session` `close_browser`
 `enable_user_interaction` `resolve_security_wall_login` `chrome_dialogs` `chrome_dialog_click` · health: `get_system_health` `doctor` `audit_detectability` `solve_captcha` ·
 memory/learning: `remember` `recall_memory` `query_arsenal` `append_arsenal` `record_arsenal_attempt`
 `fetch_skill` `record_application` `check_already_applied` `generate_resume`

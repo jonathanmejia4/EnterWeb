@@ -398,7 +398,7 @@ reports that the launch will create it, and creates nothing itself.
 ## 4. The tools (grouped)
 
 The authoritative count is `grep -c '^@mcp.tool' web-agent/mcp_server/stealth_browser.py`
-(73 at this commit); the groups below are the map, not the tally.
+(75 at this commit); the groups below are the map, not the tally.
 
 - **Navigation:** `stealth_navigate` · `organic_navigate` · `go_back` · `list_tabs` · `switch_to_tab` · `close_tab` · `close_browser` · `restart_browser` · `reconnect_browser` · `wait_for_stability`
 - **Perception (visionless):** `snapshot_page` · `scrape_page_text` · `take_screenshot` · `inspect_dom` · `get_iframe_content`
@@ -408,6 +408,8 @@ The authoritative count is `grep -c '^@mcp.tool' web-agent/mcp_server/stealth_br
 - **Profiles/sessions:** `list_profiles` · `attach_profile` · `save_profile` · `set_default_profile` · `attach_pid` · `switch_session`
 - **Login walls:** `resolve_security_wall_login` (Google "browser may not be secure": plain un-automated Chrome handoff on the same profile; the human signs in)
 - **Chrome dialogs:** `chrome_dialogs` · `chrome_dialog_click` (relay + click for browser-chrome-level dialogs, e.g. managed-account notices, that the DOM/CDP layer can't see directly)
+- **Mouse buttons:** `click_element` · `click_in_iframe` · `mouse_in_iframe` take `button` (`left` default · `right` · `middle`) and `click_count` (2 = double-click); a right click is a trusted CDP click that fires a real `contextmenu`
+- **Permissions:** `grant_permissions` (origin-scoped, default clipboard-read + clipboard-write; grant the top page's origin — Chrome checks it for cross-origin iframes too; `*` refused) · `clear_permissions`
 - **Low-level:** `browser_evaluate` · `dispatch_event` · `enable_user_interaction` · `cookie_export` · `cookie_import` · `clear_cookies` · `show_file_preview` · `network_log_start` · `network_log_drain`
 - **CAPTCHA:** `solve_captcha`
 - **Downloads:** `list_downloads`
